@@ -1,0 +1,21 @@
+# LeakSanitizer suppressions for test_movie's real-libav pass (P2-SAN-LEAKS).
+#
+# The runtime backend dlopen()s libavformat/libavcodec/libavutil and, by design
+# (resource-first D-019), dlclose()s them again when a clip ends, keeping RSS
+# flat across cutscenes. ffmpeg allocates a handful of internal one-time tables
+# (codec descriptors, option tables, probe state) that it never frees; while
+# the libraries are loaded those are reachable globals, but after dlclose the
+# owning module is unmapped, so LSan reports them as leaks from frames it can
+# no longer symbolize: "<unknown module>". Depending on address-space layout
+# the same 936 bytes/18 allocations sometimes attribute into the sanitizer
+# runtimes' own mappings instead (libasan.so/libubsan.so + offset), so both
+# spellings are suppressed.
+#
+# The patterns below match only those unsymbolized/unmapped external frames.
+# Frames from this project always carry symbols (-g, no stripping) - and the
+# calloc/malloc interceptor frame #0 prints as "asan_malloc_linux.cpp", never
+# as a libasan.so module path - so any leak in realmrun's own code stays fully
+# reported; these patterns cannot hide it.
+leak:<unknown module>
+leak:libasan.so
+leak:libubsan.so

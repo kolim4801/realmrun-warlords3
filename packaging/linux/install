@@ -1,0 +1,346 @@
+#!/bin/sh
+# ============================================================================
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Warlords III: Darklords Rising — Native 64-Bit Port (realmrun)
+# Installer Backend (invoked by Graphical Setup Wizard or CLI --cli)
+# Packaged by tools/make-release.sh; the version comes from the package VERSION file.
+# ============================================================================
+set -eu
+
+PKG_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+RR_VERSION=$(awk 'NR==1{print $1}' "$PKG_DIR/VERSION" 2>/dev/null || true)
+[ -n "$RR_VERSION" ] || RR_VERSION="unknown"
+INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/warlords3-native-port"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/warlords3-native-port"
+BIN_DIR="$HOME/.local/bin"
+
+GOG_EXE=""
+ORIG_DIR=""
+W3CP="on"
+W3CP_TWEAKS="off"
+COOP="on"
+FULLSCREEN="on"
+MAKE_LAUNCHER=1
+GAME_DIR=""
+COVER_OVERWRITE=0
+DISPLAY_MODE="crt"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --yes|--force) shift ;;
+        --gog-installer) GOG_EXE="${2:-}"; shift 2 ;;
+        --original|--data-dir) ORIG_DIR="${2:-}"; shift 2 ;;
+        --w3cp) W3CP="${2:-on}"; shift 2 ;;
+        --w3cp-tweaks) W3CP_TWEAKS="${2:-off}"; shift 2 ;;
+        --coop) COOP="${2:-on}"; shift 2 ;;
+        --fullscreen) FULLSCREEN="${2:-on}"; shift 2 ;;
+        --no-launcher) MAKE_LAUNCHER=0; shift ;;
+        --game-dir) GAME_DIR="${2:-}"; shift 2 ;;
+        --cover-overwrite) COVER_OVERWRITE=1; shift ;;
+        --display) DISPLAY_MODE="${2:-crt}"; shift 2 ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./install [--gog-installer setup_warlords_iii_*.exe | --original /path/to/Warlords3]
+                 [--w3cp on|off] [--w3cp-tweaks on|off] [--coop on|off] [--fullscreen on|off] [--no-launcher]
+                 [--game-dir /path/to/console/game/folder] [--cover-overwrite]
+  --game-dir         Console game folder (the one holding launch.sh, e.g. the VIM1S
+                     /mnt/games/games/Warlords3-Frontier) that receives cover.png.
+                     Default: the game data folder, if it holds a launch.sh.
+  --cover-overwrite  Replace an existing, different cover.png there (default: keep it).
+  --display MODE     Display filter: crt (default) | linear | sharp | integer. Shift+F11 cycles in game.
+EOF
+            exit 0 ;;
+        *) printf "Warning: ignoring unknown option %s\n" "$1"; shift ;;
+    esac
+done
+
+if [ -z "$GOG_EXE" ] && [ -z "$ORIG_DIR" ]; then
+    printf "ERROR: Specify --gog-installer <setup_warlords_iii_*.exe> or --original <game_folder>.\n" >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR"
+
+# 1. Install realmrun native engine binaries & clean-room documentation
+printf "Installing native 64-bit realmrun v%s binaries...\n" "$RR_VERSION"
+cp -f "$PKG_DIR/bin/"* "$INSTALL_ROOT/bin/"
+chmod +x "$INSTALL_ROOT/bin/"*
+for doc in README.md LICENSE LICENSE-docs LEGAL.md THIRD-PARTY-NOTICES.txt VERSION sdl-fallback.sh; do
+    [ -f "$PKG_DIR/$doc" ] && cp -f "$PKG_DIR/$doc" "$INSTALL_ROOT/"
+done
+
+# 2. Extract or link Warlords III: Darklords Rising game data (clean data only, no Win32 binaries)
+DATA_TARGET="$INSTALL_ROOT/gamedata"
+find_rul_file() {
+    frontier=$(find "$1" -maxdepth 2 -iname 'frontier.rul' 2>/dev/null | head -n 1)
+    if [ -n "$frontier" ]; then
+        printf '%s\n' "$frontier"
+    else
+        darklord=$(find "$1" -maxdepth 2 -iname 'darklord.rul' 2>/dev/null | head -n 1)
+        if [ -n "$darklord" ]; then
+            printf '%s\n' "$darklord"
+        else
+            find "$1" -maxdepth 2 -iname 'default.rul' 2>/dev/null | head -n 1
+        fi
+    fi
+}
+
+if [ -n "$GOG_EXE" ]; then
+    if [ ! -f "$GOG_EXE" ]; then
+        printf "ERROR: GOG installer not found: %s\n" "$GOG_EXE" >&2
+        exit 1
+    fi
+    INNOEXTRACT=""
+    if [ -x "$PKG_DIR/tools/innoextract/innoextract" ]; then
+        INNOEXTRACT="$PKG_DIR/tools/innoextract/innoextract"
+    elif command -v innoextract >/dev/null 2>&1; then
+        INNOEXTRACT=$(command -v innoextract)
+    fi
+    if [ -z "$INNOEXTRACT" ]; then
+        printf "ERROR: 'innoextract' is required to unpack GOG .exe installers.\n" >&2
+        printf "Install it via your package manager (e.g. sudo apt install innoextract) and click Install again.\n" >&2
+        exit 1
+    fi
+    printf "Extracting GOG installer via innoextract (this takes ~10-20s)...\n"
+    STAGE_EXTRACT=$(mktemp -d "${TMPDIR:-/tmp}/w3-extract.XXXXXX")
+    cleanup_stage() { rm -rf "$STAGE_EXTRACT"; }
+    trap cleanup_stage EXIT INT TERM
+    "$INNOEXTRACT" -s -d "$STAGE_EXTRACT" "$GOG_EXE"
+
+    RUL_FOUND=$(find_rul_file "$STAGE_EXTRACT")
+    if [ -z "$RUL_FOUND" ]; then
+        printf "ERROR: Frontier.rul / Darklord.rul not found inside %s. Verify it is the Warlords III: Darklords Rising installer.\n" "$GOG_EXE" >&2
+        exit 1
+    fi
+    SRC_DATA_DIR=$(dirname "$RUL_FOUND")
+    rm -rf "$DATA_TARGET"
+    mkdir -p "$DATA_TARGET"
+    cp -Rf "$SRC_DATA_DIR/." "$DATA_TARGET/"
+    # Strip Windows executables/DLLs per clean-room policy
+    find "$DATA_TARGET" -maxdepth 2 \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
+    trap - EXIT INT TERM
+    rm -rf "$STAGE_EXTRACT"
+    FINAL_DATA_DIR="$DATA_TARGET"
+else
+    if [ ! -d "$ORIG_DIR" ]; then
+        printf "ERROR: Game directory not found: %s\n" "$ORIG_DIR" >&2
+        exit 1
+    fi
+    RUL_FOUND=$(find_rul_file "$ORIG_DIR")
+    if [ -z "$RUL_FOUND" ]; then
+        printf "ERROR: Frontier.rul / Darklord.rul not found inside %s.\n" "$ORIG_DIR" >&2
+        exit 1
+    fi
+    FINAL_DATA_DIR=$(CDPATH='' cd -- "$(dirname "$RUL_FOUND")" && pwd -P)
+fi
+
+RUL_BASENAME=${RUL_FOUND##*/}
+
+# Install PixelLab campaign portraits for The Elves Return & The Huge Wars if present
+CAMP_DIR=$(find "$FINAL_DATA_DIR" -maxdepth 1 -type d -iname 'campaign' 2>/dev/null | head -n 1 || true)
+if [ -n "$CAMP_DIR" ] && [ -d "$PKG_DIR/share/campaign_art" ]; then
+    ELVES_DIR=$(find "$CAMP_DIR" -maxdepth 1 -type d -iname 'elves' 2>/dev/null | head -n 1 || true)
+    GIANTS_DIR=$(find "$CAMP_DIR" -maxdepth 1 -type d -iname 'giants' 2>/dev/null | head -n 1 || true)
+    if [ -n "$ELVES_DIR" ] && [ -f "$PKG_DIR/share/campaign_art/Elves_Campaign.pcx" ]; then
+        cp -f "$PKG_DIR/share/campaign_art/Elves_Campaign.pcx" "$ELVES_DIR/Campaign.pcx" 2>/dev/null || true
+    fi
+    if [ -n "$GIANTS_DIR" ] && [ -f "$PKG_DIR/share/campaign_art/Giants_Campaign.pcx" ]; then
+        cp -f "$PKG_DIR/share/campaign_art/Giants_Campaign.pcx" "$GIANTS_DIR/Campaign.pcx" 2>/dev/null || true
+    fi
+fi
+
+printf "Verified game data in %s (%s)\n" "$FINAL_DATA_DIR" "$RUL_BASENAME"
+
+# 2b. VIM1S console cover (320x160 PNG): download from rootserver first, fall back to bundled cover.png.
+COVER_URL="${REALMRUN_COVER_URL:-https://goodoldgames.dev/media/vim1s-cover-warlords3.png}"
+COVER_DL=$(mktemp "${TMPDIR:-/tmp}/realmrun-cover.XXXXXX" 2>/dev/null || true)
+COVER_SRC=""
+if [ -n "$COVER_DL" ]; then
+    _dl_ok=0
+    if command -v curl >/dev/null 2>&1 && curl -fsSL --max-time 10 -o "$COVER_DL" -- "$COVER_URL" 2>/dev/null; then
+        _dl_ok=1
+    elif command -v wget >/dev/null 2>&1 && wget -q -T 10 -O "$COVER_DL" -- "$COVER_URL" 2>/dev/null; then
+        _dl_ok=1
+    fi
+    if [ "$_dl_ok" -eq 1 ]; then
+        _cov_sig=$(od -An -tx1 -N 8 "$COVER_DL" 2>/dev/null | tr -d ' \t\n\r' || true)
+        if [ "$_cov_sig" = "89504e470d0a1a0a" ]; then
+            chmod 0644 "$COVER_DL" 2>/dev/null || true
+            COVER_SRC="$COVER_DL"
+        fi
+    fi
+fi
+if [ -z "$COVER_SRC" ] && [ -f "$PKG_DIR/cover.png" ]; then
+    COVER_SRC="$PKG_DIR/cover.png"
+fi
+if [ -n "$COVER_SRC" ] && [ -f "$COVER_SRC" ]; then
+    cp -f "$COVER_SRC" "$INSTALL_ROOT/cover.png"
+    if [ -z "$GAME_DIR" ]; then
+        for _d in "$FINAL_DATA_DIR" "$ORIG_DIR"; do
+            if [ -n "$_d" ] && [ -f "$_d/launch.sh" ]; then GAME_DIR="$_d"; break; fi
+        done
+    fi
+    if [ -n "$GAME_DIR" ]; then
+        if [ ! -f "$GAME_DIR/launch.sh" ]; then
+            printf "Warning: no launch.sh in %s; not placing cover.png there.\n" "$GAME_DIR" >&2
+        elif [ -f "$GAME_DIR/cover.png" ] && ! cmp -s "$COVER_SRC" "$GAME_DIR/cover.png" && [ "$COVER_OVERWRITE" -ne 1 ]; then
+            printf "Kept existing %s/cover.png (use --cover-overwrite to replace it).\n" "$GAME_DIR"
+        else
+            cp -f "$COVER_SRC" "$GAME_DIR/cover.png.new" && mv -f "$GAME_DIR/cover.png.new" "$GAME_DIR/cover.png"
+            printf "Installed console cover: %s/cover.png\n" "$GAME_DIR"
+        fi
+    fi
+fi
+[ -n "$COVER_DL" ] && rm -f -- "$COVER_DL"
+
+# 2c. Display filter -> engine options.toml (display_mode / scale_mode / crt_scanlines)
+case "$DISPLAY_MODE" in
+    linear)  DM_N=0; DM_SCALE=0; DM_CRT=0 ;;
+    sharp)   DM_N=1; DM_SCALE=0; DM_CRT=0 ;;
+    integer) DM_N=2; DM_SCALE=1; DM_CRT=0 ;;
+    *)       DISPLAY_MODE=crt; DM_N=3; DM_SCALE=0; DM_CRT=1 ;;
+esac
+OPT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/realmrun"
+OPT_FILE="$OPT_DIR/options.toml"
+mkdir -p "$OPT_DIR"
+if [ -f "$OPT_FILE" ]; then
+    grep -vE '^(display_mode|scale_mode|crt_scanlines)[[:space:]]*=' "$OPT_FILE" > "$OPT_FILE.new" || true
+else
+    : > "$OPT_FILE.new"
+fi
+printf 'display_mode = %s\nscale_mode = %s\ncrt_scanlines = %s\n' "$DM_N" "$DM_SCALE" "$DM_CRT" >> "$OPT_FILE.new"
+mv -f "$OPT_FILE.new" "$OPT_FILE"
+printf "Display filter: %s (Shift+F11 cycles Linear/Sharp/Integer 2x/CRT; gamepad Back+LB/RB)\n" "$DISPLAY_MODE"
+
+# 3. Write configuration & settings
+W3CP_VAL=1; [ "$W3CP" = "off" ] && W3CP_VAL=0
+W3CP_TW_VAL=0; [ "$W3CP_TWEAKS" = "on" ] && W3CP_TW_VAL=1
+W3CP_ONOFF="on"; [ "$W3CP" = "off" ] && W3CP_ONOFF="off"
+W3CP_TW_ONOFF="off"; [ "$W3CP_TWEAKS" = "on" ] && W3CP_TW_ONOFF="on"
+FS_FLAG=""; [ "$FULLSCREEN" = "on" ] && FS_FLAG="--fullscreen"
+SETUP_FLAG="--setup"; [ "$COOP" = "off" ] && SETUP_FLAG=""
+
+reject_ctrl_chars() {
+    if [ "$2" != "$(printf '%s' "$2" | LC_ALL=C tr -d '[:cntrl:]')" ]; then
+        printf 'ERROR: %s contains control characters.\n' "$1" >&2
+        exit 1
+    fi
+}
+
+reject_ctrl_chars INSTALL_ROOT "$INSTALL_ROOT"
+reject_ctrl_chars CONFIG_DIR "$CONFIG_DIR"
+reject_ctrl_chars BIN_DIR "$BIN_DIR"
+reject_ctrl_chars FINAL_DATA_DIR "$FINAL_DATA_DIR"
+reject_ctrl_chars RUL_BASENAME "$RUL_BASENAME"
+
+toml_escape() {
+    printf '%s' "$1" | sed 's/[\\"]/\\&/g'
+}
+
+sh_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+cat > "$CONFIG_DIR/settings.cfg" <<EOF
+# Warlords III: Darklords Rising — realmrun v$RR_VERSION settings
+# Includes Warlords III Code Patch (W3CP) fixes by trixy (https://www.moddb.com/mods/warlords-iii-code-patch)
+codepatch_fixes=$W3CP_VAL
+codepatch_tweaks=$W3CP_TW_VAL
+fullscreen=$( [ "$FULLSCREEN" = "on" ] && echo 1 || echo 0 )
+data_dir=$FINAL_DATA_DIR
+rules_file=$RUL_BASENAME
+EOF
+
+cat > "$CONFIG_DIR/preset.toml" <<EOF
+# Warlords III: Darklords Rising — realmrun v$RR_VERSION Launch Preset
+# Credit: Warlords III Code Patch (W3CP) by trixy (https://www.moddb.com/mods/warlords-iii-code-patch)
+data              = "$(toml_escape "$FINAL_DATA_DIR")"
+rules             = "$(toml_escape "$RUL_BASENAME")"
+campaigns         = "all"
+resolution        = [640, 480]
+scaling           = "nearest"
+pause_when_hidden = true
+music             = on
+input             = ["controller", "touch", "mouse", "keyboard"]
+controller        = "claw-default"
+
+# Master W3CP switch (on|off)
+codepatch_fixes              = $W3CP_ONOFF
+
+# Core W3CP Bug Fixes, QoL & AI Fixes (trixy's wl3-code-patch-no-tweaks.cfg — ON by default)
+codepatch.diplomacy-bugs       = on
+codepatch.diplomacy-mod        = on
+codepatch.acid-lightning-bugs  = on
+codepatch.spell-weighing-bug   = on
+codepatch.ai-skills            = on
+codepatch.print-conquered-city = on
+codepatch.low-space-bug        = on
+codepatch.version              = on
+
+# Optional W3CP Extreme Balance Tweaks (OFF by default unless enabled in Setup Wizard)
+codepatch.spells               = $W3CP_TW_ONOFF
+codepatch.hp                   = $W3CP_TW_ONOFF
+codepatch.neutrals             = $W3CP_TW_ONOFF
+codepatch.city                 = $W3CP_TW_ONOFF
+codepatch.upkeep               = $W3CP_TW_ONOFF
+codepatch.quest-penalty        = $W3CP_TW_ONOFF
+codepatch.quest-communism      = $W3CP_TW_ONOFF
+codepatch.quests               = $W3CP_TW_ONOFF
+codepatch.sites-income         = $W3CP_TW_ONOFF
+codepatch.map-view             = $W3CP_TW_ONOFF
+codepatch.production-time      = off
+EOF
+
+# 4. Create ~/.local/bin/warlords3-native-port launcher
+cat > "$BIN_DIR/warlords3-native-port" <<EOF
+#!/bin/sh
+set -eu
+[ -f $(sh_quote "$INSTALL_ROOT/sdl-fallback.sh") ] && . $(sh_quote "$INSTALL_ROOT/sdl-fallback.sh") && sdl_fallback
+ENGINE=$(sh_quote "$INSTALL_ROOT/bin/realmrun")
+DATA_DIR=$(sh_quote "$FINAL_DATA_DIR")
+RULES_FILE=$(sh_quote "$RUL_BASENAME")
+PRESET_FILE=$(sh_quote "$CONFIG_DIR/preset.toml")
+export REALMRUN_CODEPATCH_FIXES="$W3CP_VAL"
+export REALMRUN_CODEPATCH_TWEAKS="$W3CP_TW_VAL"
+if [ \$# -gt 0 ]; then
+    exec "\$ENGINE" "\$@"
+fi
+exec "\$ENGINE" --preset "\$PRESET_FILE"${SETUP_FLAG:+ "$SETUP_FLAG"}${FS_FLAG:+ "$FS_FLAG"} --data "\$DATA_DIR" --rules "\$RULES_FILE"
+EOF
+chmod +x "$BIN_DIR/warlords3-native-port"
+printf "Created launcher: %s/warlords3-native-port\n" "$BIN_DIR"
+
+# 5. Create Desktop & Application Menu shortcuts
+if [ "$MAKE_LAUNCHER" -eq 1 ]; then
+    APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$APP_DIR"
+    DESKTOP_FILE="$APP_DIR/warlords3-native-port.desktop"
+    # Exec quoting is decoded after desktop entry string escaping.
+    DESKTOP_EXEC=$(printf '%s' "$BIN_DIR/warlords3-native-port" |
+        sed 's/\\/\\\\\\\\/g; s/["$`]/\\\\&/g; s/%/%%/g')
+    cat > "$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Warlords III: Darklords Rising
+GenericName=Turn-Based Fantasy Strategy (Native 64-Bit Port)
+Comment=Play Warlords III: Darklords Rising natively via realmrun v$RR_VERSION (W3CP + 1-8P Co-op)
+Exec="$DESKTOP_EXEC"
+Terminal=false
+Categories=Game;StrategyGame;
+StartupNotify=true
+EOF
+    chmod +x "$DESKTOP_FILE"
+    if [ -d "$HOME/Desktop" ]; then
+        cp -f "$DESKTOP_FILE" "$HOME/Desktop/warlords3-native-port.desktop"
+        chmod +x "$HOME/Desktop/warlords3-native-port.desktop"
+        if command -v gio >/dev/null 2>&1; then
+            gio set "$HOME/Desktop/warlords3-native-port.desktop" metadata::trusted true 2>/dev/null || true
+        fi
+    fi
+    printf "Created Desktop & Application Menu shortcuts.\n"
+fi
+
+printf "Warlords III: Darklords Rising (realmrun v%s) installed cleanly!\n" "$RR_VERSION"

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+SCRIPT_DIR=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd -P)
+export WARLORDS3_PKG_DIR="$SCRIPT_DIR"
+[ -f "$SCRIPT_DIR/sdl-fallback.sh" ] && . "$SCRIPT_DIR/sdl-fallback.sh" && sdl_fallback
+exec "$SCRIPT_DIR/bin/warlords3-setup-gui" "$@"

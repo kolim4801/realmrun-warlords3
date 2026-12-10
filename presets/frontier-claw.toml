@@ -1,0 +1,42 @@
+# realmrun preset: frontier-claw
+#
+# This is a realmrun launch preset in our OWN minimal config format (a strict
+# TOML subset, parsed by src/core/preset.c). It is NOT an original game file and
+# contains NO original game data, text or paths. The installer (tools/install.sh)
+# writes the real data/overlay locations for the user's own copy; the values
+# below are placeholders relative to the user's own data directory.
+#
+# Target: the MSI Claw handheld with the Frontier 1.4.3 mod set and the
+# claw-default controller layout.
+
+# Read-only base install and the always-mounted overlay. Placeholders, relative
+# to the user's own data dir -- the installer fills in the real locations.
+data    = "base"
+overlay = "frontier"
+
+# Ruleset and campaigns.
+rules     = "Frontier.rul"
+campaigns = "all"
+
+# Warlords III Code Patch (W3CP) fixes: master switch (advanced; off = vanilla).
+# Per-group overrides are optional via `codepatch.<group> = on|off` (e.g.
+# `codepatch.production-time = on` or `codepatch.city = off`).
+codepatch_fixes = on
+
+# Render at the original 640x480 (D-008) with nearest scaling (D-010; "integer"
+# also allowed). There is deliberately NO fps key: the engine is purely
+# event-driven and draws only on change (D-016).
+resolution = [640, 480]
+scaling    = "nearest"
+
+# Pause (no redraw / no audio decode) while the window is hidden (D-016); music.
+pause_when_hidden = true
+music             = on
+
+# Input peripherals (D-015): the installer pre-selects from hardware detection;
+# touch and mouse stay available in the UI as a fallback. Valid classes:
+# controller, touch, mouse, keyboard, pen, joystick.
+input = ["controller", "touch", "mouse", "keyboard"]
+
+# Default controller layout (D-014; user-remappable via the built-in mapper).
+controller = "claw-default"
