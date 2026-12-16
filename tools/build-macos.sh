@@ -5,7 +5,7 @@ unset CDPATH
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-VERSION=1.6.0
+VERSION=1.7.0
 out=dist-macos
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -602,9 +602,9 @@ installer (setup_warlords_iii*.exe) from Downloads or from the folder you
 select, no extra installs and no internet needed.
 
 Display filter (default CRT scanlines, like our JA2 port): Shift+F11 cycles
-Linear Smooth / Sharp Pixel / Integer 2x / CRT Scanlines (Ctrl+Shift+F11
-backwards). Gamepad: hold Back (Select) and press RB / LB. Cmd+Enter or F11
-toggles fullscreen.
+Linear Smooth / Sharp Pixel / Integer 2x / CRT Scanlines / Curved CRT /
+xBR Smooth (Ctrl+Shift+F11 backwards). Gamepad: hold Back (Select) and press
+RB / LB. Cmd+Enter or F11 toggles fullscreen.
 README
 
 tar -czf "$work/$name.tar.gz" -C "$work" "$name"

@@ -9,6 +9,16 @@ foreach(mod ${REALMRUN_TEST_MODULES})
     add_test(NAME ${mod} COMMAND test_${mod})
 endforeach()
 
+# These presentation helpers also build without SDL.
+foreach(mod xbr_cpu sidepanel)
+    add_executable(test_${mod} test_${mod}.c ../src/platform/${mod}.c)
+    target_include_directories(test_${mod} PRIVATE ../src)
+    target_link_libraries(test_${mod} PRIVATE realmrun_core)
+    target_compile_options(test_${mod} PRIVATE -Wall -Wextra)
+    realmrun_apply_tune(test_${mod})
+    add_test(NAME ${mod} COMMAND test_${mod})
+endforeach()
+
 # test_movie drives the real runtime libav backend through its rejecting-open
 # path; ffmpeg's never-freed internal tables read as "<unknown module>" LSan
 # leaks once the wrapper dlclose()s the libraries (P2-SAN-LEAKS). The

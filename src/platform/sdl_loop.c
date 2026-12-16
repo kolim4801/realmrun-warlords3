@@ -4,6 +4,7 @@
 #include <SDL.h>
 #include <dirent.h>
 #include <limits.h>
+#include <math.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,8 @@
 #include "../core/vfs.h"              /* movie file lookup (T-M2-05) */
 #include "../core/pcx.h"              /* TURN.PCX banner art decode (recon 2026-11-08) */
 #include "sdl_audio.h"                /* optional audio device, hidden-pause (T-M2-04) */
+#include "sidepanel.h"
+#include "xbr_cpu.h"
 #include "../ui/hud.h"                /* in-game HUD strip, stack markers, peace modals (T-M6-05c) */
 #include "../ui/setup_screen.h"       /* new-game setup screen (T-M4-06 slice 2) */
 
@@ -81,19 +84,23 @@ static void fb_placeholder(game_fb *fb)
             fb->pixels[(size_t)y * (size_t)fb->w + (size_t)x] = (uint8_t)(((x / 16) ^ (y / 16)) & 0xFF);
 }
 
-/* Convert one framebuffer rect to a contiguous RGBA block and stream it into
- * the texture. `scratch` must hold at least rect.w*rect.h RGBA pixels. */
-static int upload_rect(SDL_Texture *tex, const game_fb *fb, realmrun_rect r, uint32_t *scratch)
+static void sdl_expand_rgba(const game_fb *fb, realmrun_rect r, uint8_t *rgba)
 {
     for (int y = 0; y < r.h; y++) {
         const uint8_t *src = fb->pixels + (size_t)(r.y + y) * fb->w + r.x;
-        uint32_t *dst = scratch + (size_t)y * r.w;
-        for (int x = 0; x < r.w; x++) {
+        uint8_t *dst = rgba + (size_t)y * r.w * 4;
+        for (int x = 0; x < r.w; x++, dst += 4) {
             const uint8_t *rgb = fb->palette + 3u * src[x];
-            dst[x] = ((uint32_t)rgb[0] << 0) | ((uint32_t)rgb[1] << 8) |
-                     ((uint32_t)rgb[2] << 16) | ((uint32_t)0xFFu << 24);
+            memcpy(dst, rgb, 3);
+            dst[3] = 255;
         }
     }
+}
+
+/* `scratch` must hold at least r.w * r.h RGBA pixels. */
+static int upload_rect(SDL_Texture *tex, const game_fb *fb, realmrun_rect r, uint32_t *scratch)
+{
+    sdl_expand_rgba(fb, r, (uint8_t *)scratch);
     SDL_Rect sr = { r.x, r.y, r.w, r.h };
     return SDL_UpdateTexture(tex, &sr, scratch, r.w * 4);
 }
@@ -201,6 +208,90 @@ typedef struct {
 
 static realmrun_options g_active_options;
 static realmrun_rotation g_rotation;
+static const float k_curvature = 0.06f;
+static int g_curved_presented;
+
+typedef struct {
+    SDL_Renderer *renderer;
+    SDL_Texture *texture;
+    uint32_t *pixels;
+    int w, h;
+} sdl_pixel_texture;
+
+static sdl_pixel_texture g_xbr_output, g_panel_left, g_panel_right;
+static uint8_t *g_xbr_source;
+static size_t g_xbr_source_capacity;
+static int g_xbr_valid;
+static rr_protocol g_panel_protocol;
+static int last_human_side = -1;
+
+static void sdl_pixel_texture_free(sdl_pixel_texture *surface)
+{
+    if (surface->texture) SDL_DestroyTexture(surface->texture);
+    free(surface->pixels);
+    *surface = (sdl_pixel_texture){0};
+}
+
+static void sdl_drop_cached_textures(void)
+{
+    sdl_pixel_texture_free(&g_xbr_output);
+    sdl_pixel_texture_free(&g_panel_left);
+    sdl_pixel_texture_free(&g_panel_right);
+    g_xbr_valid = 0;
+}
+
+static int sdl_pixel_texture_prepare(sdl_pixel_texture *surface, SDL_Renderer *ren,
+                                      int w, int h, Uint32 format, SDL_ScaleMode filter)
+{
+    if (surface->renderer == ren && surface->w == w && surface->h == h)
+        return 1;
+    sdl_pixel_texture_free(surface);
+    if (w <= 0 || h <= 0 || w > INT_MAX / 4 || (size_t)w > SIZE_MAX / 4 / h)
+        return 0;
+    surface->texture = SDL_CreateTexture(ren, format, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!surface->texture)
+        return 0;
+    surface->pixels = malloc((size_t)w * h * 4);
+    if (!surface->pixels || SDL_SetTextureScaleMode(surface->texture, filter) != 0) {
+        sdl_pixel_texture_free(surface);
+        return 0;
+    }
+    surface->renderer = ren;
+    surface->w = w;
+    surface->h = h;
+    return 1;
+}
+
+static SDL_Texture *sdl_frame_texture(SDL_Renderer *ren, SDL_Texture *tex,
+                                       const game_fb *fb, int uploaded)
+{
+    if (!realmrun_options_display_xbr(&g_active_options)) {
+        g_xbr_valid = 0;
+        return tex;
+    }
+    sdl_pixel_texture *scaled = &g_xbr_output;
+    int w = 2 * fb->w, h = 2 * fb->h;
+    if (uploaded || scaled->renderer != ren || scaled->w != w || scaled->h != h)
+        g_xbr_valid = 0;
+    if (!g_xbr_valid) {
+        if (!sdl_pixel_texture_prepare(scaled, ren, w, h, SDL_PIXELFORMAT_RGBA32,
+                                       SDL_ScaleModeLinear))
+            return tex;
+        size_t bytes = (size_t)fb->w * fb->h * 4;
+        if (bytes > g_xbr_source_capacity) {
+            uint8_t *rgba = realloc(g_xbr_source, bytes);
+            if (!rgba) return tex;
+            g_xbr_source = rgba;
+            g_xbr_source_capacity = bytes;
+        }
+        sdl_expand_rgba(fb, (realmrun_rect){0, 0, fb->w, fb->h}, g_xbr_source);
+        if (!realmrun_xbr_scale(g_xbr_source, fb->w, fb->h, (uint8_t *)scaled->pixels, 2) ||
+            SDL_UpdateTexture(scaled->texture, NULL, scaled->pixels, w * 4) != 0)
+            return tex;
+        g_xbr_valid = 1;
+    }
+    return scaled->texture;
+}
 
 static int sdl_rotation_swaps_axes(void)
 {
@@ -241,8 +332,54 @@ static void sdl_compute_present_dst(int fb_w, int fb_h, int out_w, int out_h,
     *out_dst = dst;
 }
 
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+static int sdl_copy_curved(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst)
+{
+    enum { COLS = 32, ROWS = 24, STRIDE = COLS + 1 };
+    SDL_Vertex vertices[STRIDE * (ROWS + 1)];
+    int indices[6 * COLS * ROWS];
+    int n = 0;
+    for (int row = 0; row <= ROWS; row++) {
+        float ty = (float)row / ROWS;
+        float v = 2.0f * ty - 1.0f;
+        for (int col = 0; col <= COLS; col++) {
+            float tx = (float)col / COLS;
+            float u = 2.0f * tx - 1.0f;
+            float x = dst->x + 0.5f * dst->w * (1.0f + u * (1.0f - k_curvature * v * v));
+            float y = dst->y + 0.5f * dst->h * (1.0f + v * (1.0f - k_curvature * u * u));
+            Uint8 shade = (Uint8)(255.0f * (1.0f - 0.28f * (u * u + v * v) / 2.0f));
+            int i = row * STRIDE + col;
+            vertices[i] = (SDL_Vertex){{x, y}, {shade, shade, shade, 255}, {tx, ty}};
+            if (row < ROWS && col < COLS) {
+                indices[n++] = i;
+                indices[n++] = i + 1;
+                indices[n++] = i + STRIDE;
+                indices[n++] = i + 1;
+                indices[n++] = i + STRIDE + 1;
+                indices[n++] = i + STRIDE;
+            }
+        }
+    }
+    return SDL_RenderGeometry(ren, tex, vertices, STRIDE * (ROWS + 1), indices, n);
+}
+#endif
+
 static int sdl_copy_frame(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst)
 {
+    static int curved_fallback_noted;
+    g_curved_presented = 0;
+    if (realmrun_options_display_curved(&g_active_options)) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (g_rotation == REALMRUN_ROT_0 && sdl_copy_curved(ren, tex, dst) == 0) {
+            g_curved_presented = 1;
+            return 0;
+        }
+#endif
+        if (!curved_fallback_noted) {
+            fputs("realmrun: curved CRT unavailable (rotation/renderer), using flat CRT\n", stderr);
+            curved_fallback_noted = 1;
+        }
+    }
     if (g_rotation == REALMRUN_ROT_0)
         return SDL_RenderCopy(ren, tex, NULL, dst);
 
@@ -288,6 +425,18 @@ static int sdl_output_to_game(int fb_w, int fb_h, int out_w, int out_h,
     x -= dst.x;
     y -= dst.y;
     int inside = x >= 0 && x < dst.w && y >= 0 && y < dst.h;
+    if (g_curved_presented) {
+        float px = x < 0 ? -1.0f : x >= dst.w ? 1.0f : 2.0f * (x + 0.5f) / dst.w - 1.0f;
+        float py = y < 0 ? -1.0f : y >= dst.h ? 1.0f : 2.0f * (y + 0.5f) / dst.h - 1.0f;
+        float u = px, v = py;
+        for (int i = 0; i < 8; i++) {
+            u = px / (1.0f - k_curvature * v * v);
+            v = py / (1.0f - k_curvature * u * u);
+        }
+        *gx = u < -1.0f ? 0 : u >= 1.0f ? fb_w - 1 : (int)((u + 1.0f) * 0.5f * fb_w);
+        *gy = v < -1.0f ? 0 : v >= 1.0f ? fb_h - 1 : (int)((v + 1.0f) * 0.5f * fb_h);
+        return inside && u >= -1.0f && u < 1.0f && v >= -1.0f && v < 1.0f;
+    }
     *gx = x < 0 ? 0 : x >= dst.w ? fb_w - 1 : (int)((int64_t)x * fb_w / dst.w);
     *gy = y < 0 ? 0 : y >= dst.h ? fb_h - 1 : (int)((int64_t)y * fb_h / dst.h);
     return inside;
@@ -303,19 +452,67 @@ static void sdl_draw_crt_scanlines(SDL_Renderer *ren, const SDL_Rect *dst, int e
     int step = dst->h / 240;
     if (step < 2) step = 2;
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 44);
-    for (int y = dst->y + 1; y < dst->y + dst->h; y += step)
-        SDL_RenderDrawLine(ren, dst->x, y, dst->x + dst->w - 1, y);
+    for (int y = dst->y + 1; y < dst->y + dst->h; y += step) {
+        int inset = 0;
+        if (g_curved_presented) {
+            float v = 2.0f * (y - dst->y) / dst->h - 1.0f;
+            inset = (int)ceilf(0.5f * dst->w * k_curvature * v * v);
+            float edge = 1.0f - fabsf(v);
+            if (edge < k_curvature) {
+                /* On the top and bottom edges, the mesh also scales u by 1 - k. */
+                float half_width = (1.0f - k_curvature) * sqrtf(edge / k_curvature);
+                int edge_inset = (int)ceilf(0.5f * dst->w * (1.0f - half_width));
+                if (edge_inset > inset) inset = edge_inset;
+            }
+        }
+        int left = dst->x + inset;
+        int right = dst->x + dst->w - 1 - inset;
+        if (left <= right)
+            SDL_RenderDrawLine(ren, left, y, right, y);
+    }
     SDL_SetRenderDrawBlendMode(ren, blend);
 }
 
 static SDL_Texture *g_present_tex;
+static int g_applied_display_mode;
 static char g_ui_banner[128];
 static Uint32 g_ui_banner_until = 0;
 
 static void sdl_save_options_if_changed(void);
 
+static void sdl_reset_framebuffer_texture(sdl_surface *s)
+{
+    sdl_drop_cached_textures();
+
+    Uint32 format;
+    int access, w, h;
+    SDL_ScaleMode scale;
+    if (SDL_QueryTexture(s->tex, &format, &access, &w, &h) == 0 &&
+        SDL_GetTextureScaleMode(s->tex, &scale) == 0) {
+        SDL_Texture *tex = SDL_CreateTexture(s->ren, format, access, w, h);
+        if (tex) {
+            if (SDL_SetTextureScaleMode(tex, scale) == 0) {
+                SDL_DestroyTexture(s->tex);
+                s->tex = tex;
+                g_present_tex = tex;
+                return;
+            }
+            SDL_DestroyTexture(tex);
+        }
+    }
+    fprintf(stderr, "realmrun: could not recreate framebuffer texture: %s\n", SDL_GetError());
+}
+
 static void sdl_apply_display_filter(void)
 {
+    g_applied_display_mode = g_active_options.display_mode;
+    if (!realmrun_options_display_xbr(&g_active_options)) {
+        sdl_pixel_texture_free(&g_xbr_output);
+        free(g_xbr_source);
+        g_xbr_source = NULL;
+        g_xbr_source_capacity = 0;
+        g_xbr_valid = 0;
+    }
     if (g_present_tex) {
         SDL_SetTextureScaleMode(g_present_tex,
             realmrun_options_display_nearest(&g_active_options) ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -332,19 +529,13 @@ static void sdl_cycle_display_mode(int dir)
     sdl_save_options_if_changed();
 }
 
-/* Gamepad: hold Back (Select) and press RB / LB to cycle the display filter. */
-static int sdl_display_combo(const SDL_Event *ev)
+static void sdl_toggle_side_panels(void)
 {
-    if (ev->type != SDL_CONTROLLERBUTTONDOWN)
-        return 0;
-    if (ev->cbutton.button != SDL_CONTROLLER_BUTTON_RIGHTSHOULDER &&
-        ev->cbutton.button != SDL_CONTROLLER_BUTTON_LEFTSHOULDER)
-        return 0;
-    SDL_GameController *gc = SDL_GameControllerFromInstanceID(ev->cbutton.which);
-    if (!gc || !SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))
-        return 0;
-    sdl_cycle_display_mode(ev->cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER ? 1 : -1);
-    return 1;
+    g_active_options.side_panels ^= 1;
+    snprintf(g_ui_banner, sizeof g_ui_banner, "Side panels: %s",
+             g_active_options.side_panels ? "on" : "off");
+    g_ui_banner_until = SDL_GetTicks() + 1800u;
+    sdl_save_options_if_changed();
 }
 
 static void sdl_toggle_fullscreen(SDL_Window *win)
@@ -373,7 +564,7 @@ static void setup_present(sdl_surface *s)
                                 g_active_options.scale_mode, &dst);
         SDL_SetRenderDrawColor(s->ren, 0, 0, 0, 255);
         SDL_RenderClear(s->ren);
-        sdl_copy_frame(s->ren, s->tex, &dst);
+        sdl_copy_frame(s->ren, sdl_frame_texture(s->ren, s->tex, s->fb, 1), &dst);
         sdl_draw_crt_scanlines(s->ren, &dst, g_active_options.crt_scanlines);
         SDL_RenderPresent(s->ren);
     }
@@ -564,6 +755,8 @@ static void sdl_sync_live_options(realmrun_sdl_loop_opts *opts,
                                   int save_disk)
 {
     realmrun_options_clamp(&g_active_options);
+    if (g_active_options.display_mode != g_applied_display_mode)
+        sdl_apply_display_filter();
     int w3cp_changed = (g_active_options.w3cp_core ? 1 : 0) != g_synced_w3cp_core ||
                        (g_active_options.w3cp_tweaks ? 1 : 0) != g_synced_w3cp_tweaks;
     int apply_cp = save_disk && (!opts || !opts->codepatch_cli_override || w3cp_changed);
@@ -966,6 +1159,57 @@ static void sdl_touch_to_game(SDL_Window *win, SDL_Renderer *ren,
 static SDL_GameController *g_open_pads[SDL_MAX_OPEN_PADS];
 static SDL_Joystick       *g_open_joys[SDL_MAX_OPEN_PADS];
 static SDL_JoystickID      g_open_pad_ids[SDL_MAX_OPEN_PADS];
+enum { PAD_BACK_UP, PAD_BACK_PENDING, PAD_BACK_USED };
+static uint8_t g_pad_back_state[SDL_MAX_OPEN_PADS];
+
+static int sdl_display_shortcut(SDL_Event *ev)
+{
+    if (ev->type == SDL_KEYDOWN && (ev->key.keysym.mod & KMOD_SHIFT)) {
+        if (ev->key.keysym.sym == SDLK_F11) {
+            if (!ev->key.repeat)
+                sdl_cycle_display_mode((ev->key.keysym.mod & KMOD_CTRL) ? -1 : 1);
+            return 1;
+        }
+        if (ev->key.keysym.sym == SDLK_F12) {
+            if (!ev->key.repeat) sdl_toggle_side_panels();
+            return 1;
+        }
+    }
+    if (ev->type != SDL_CONTROLLERBUTTONDOWN && ev->type != SDL_CONTROLLERBUTTONUP)
+        return 0;
+
+    int slot = 0;
+    while (slot < SDL_MAX_OPEN_PADS &&
+           (!g_open_pads[slot] || g_open_pad_ids[slot] != ev->cbutton.which))
+        slot++;
+    if (slot == SDL_MAX_OPEN_PADS)
+        return 0;
+    uint8_t *back = &g_pad_back_state[slot];
+    Uint8 button = ev->cbutton.button;
+    if (button == SDL_CONTROLLER_BUTTON_BACK) {
+        if (ev->type == SDL_CONTROLLERBUTTONDOWN) {
+            *back = PAD_BACK_PENDING;
+            return 1;
+        }
+        int pending = *back == PAD_BACK_PENDING;
+        *back = PAD_BACK_UP;
+        if (!pending) return 1;
+        /* Dispatch a plain Back tap only after it can no longer form a chord. */
+        ev->type = SDL_CONTROLLERBUTTONDOWN;
+        ev->cbutton.state = SDL_PRESSED;
+        return 0;
+    }
+    if (ev->type != SDL_CONTROLLERBUTTONDOWN || *back == PAD_BACK_UP)
+        return 0;
+    if (button == SDL_CONTROLLER_BUTTON_X)
+        sdl_toggle_side_panels();
+    else if (button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER || button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER)
+        sdl_cycle_display_mode(button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER ? 1 : -1);
+    else
+        return 0;
+    *back = PAD_BACK_USED;
+    return 1;
+}
 
 static void sdl_blit_cursor_pcx(game_fb *fb, const realmrun_pcx *pcx,
                                 int cx, int cy, int col, int row, int hx, int hy)
@@ -1244,6 +1488,7 @@ static void sdl_close_controller_slot(int i)
         g_open_joys[i] = NULL;
     }
     g_open_pad_ids[i] = -1;
+    g_pad_back_state[i] = PAD_BACK_UP;
 }
 
 static void sdl_sync_open_controllers(void)
@@ -4612,7 +4857,7 @@ typedef struct {
 static const char *const k_mm_opt_tabs[] = {
     "1. Audio & Gameplay", "2. Display & Controls"
 };
-static const int k_mm_opt_rows[] = {9, 10};
+static const int k_mm_opt_rows[] = {9, 12};
 static const char *const k_mm_opt_speed[] = {"Slow", "Normal", "Fast", "Instant"};
 static const char *const k_mm_opt_ai[] = {"1x", "2x", "4x", "Instant"};
 static const char *const k_mm_opt_combat[] = {"Full Arena", "Fast", "Summary"};
@@ -4620,7 +4865,7 @@ static const char *const k_mm_opt_autosave[] = {"Off", "Every Turn", "Every 5 Tu
 static const char *const k_mm_opt_scale[] = {"Fit 4:3", "Integer", "Borderless"};
 static const char *const k_mm_opt_rules[] = {"Default.rul", "Frontier.rul"};
 
-static const sdl_mm_option k_mm_options[2][10] = {
+static const sdl_mm_option k_mm_options[2][12] = {
     {
         {"Master Volume", &g_active_options.master_vol, 0, NULL},
         {"SFX Volume", &g_active_options.sfx_vol, 0, NULL},
@@ -4633,7 +4878,9 @@ static const sdl_mm_option k_mm_options[2][10] = {
         {"W3CP Balance Tweaks", &g_active_options.w3cp_tweaks, 2, NULL}
     }, {
         {"Display Scaling", &g_active_options.scale_mode, REALMRUN_SCALE_COUNT, k_mm_opt_scale},
+        {"Display Filter", &g_active_options.display_mode, REALMRUN_DISPLAY_COUNT, NULL},
         {"CRT Scanlines", &g_active_options.crt_scanlines, 2, NULL},
+        {"Side Panels", &g_active_options.side_panels, 2, NULL},
         {"Tactical Tile Grid", &g_active_options.show_grid, 2, NULL},
         {"Move Path Arrows", &g_active_options.show_arrows, 2, NULL},
         {"Edge Map Scroll", &g_active_options.edge_scroll, 2, NULL},
@@ -4648,7 +4895,7 @@ static const sdl_mm_option k_mm_options[2][10] = {
 enum {
     MM_OPT_TAB_Y = 94,
     MM_OPT_ROW_Y = 117,
-    MM_OPT_ROW_H = 22,
+    MM_OPT_ROW_H = 18,
     MM_OPT_VALUE_X = 305,
     MM_OPT_SLIDER_W = 150
 };
@@ -4687,6 +4934,8 @@ static void sdl_mm_change_option(realmrun_sdl_loop_opts *opts,
     }
     if (row->choice_count) {
         *row->value = (*row->value + direction + row->choice_count) % row->choice_count;
+        if (row->value == &g_active_options.display_mode)
+            realmrun_options_apply_display_mode(&g_active_options);
     } else if (click_x >= MM_OPT_VALUE_X - 5 &&
                click_x <= MM_OPT_VALUE_X + MM_OPT_SLIDER_W + 5) {
         int pct = ((click_x - MM_OPT_VALUE_X) * 100 + MM_OPT_SLIDER_W / 2) / MM_OPT_SLIDER_W;
@@ -5281,9 +5530,11 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                         char vb[16];
                         snprintf(vb, sizeof(vb), "%d%%", v);
                         sdl_text_shadow(s->fb, 464, ry + 3, vb, is_s ? c_hi : c_silver, c_shadow);
-                    } else if (row->choices) {
+                    } else if (row->choices || row->value == &g_active_options.display_mode) {
                         char cb[36];
-                        snprintf(cb, sizeof(cb), "< %s >", row->choices[*row->value]);
+                        const char *name = row->choices ? row->choices[*row->value]
+                                                        : realmrun_display_mode_name(*row->value);
+                        snprintf(cb, sizeof(cb), "< %s >", name);
                         sdl_text_shadow(s->fb, MM_OPT_VALUE_X, ry + 3, cb,
                                         is_s ? c_hi : c_gold, c_shadow);
                     } else {
@@ -5417,6 +5668,15 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                 sdl_handle_window_options(s->win, opts->audio, &ev.window);
             if (sdl_handle_controller_hotplug(&ev))
                 continue;
+            if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET) {
+                sdl_reset_framebuffer_texture(s);
+                dirty = 1;
+                continue;
+            }
+            if (sdl_display_shortcut(&ev)) {
+                dirty = 1;
+                continue;
+            }
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
             int has_pad = sdl_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
             if (ev.type == SDL_WINDOWEVENT &&
@@ -5466,12 +5726,6 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                     dirty = 1;
                 }
                 SDL_Keycode k = (ev.type == SDL_KEYDOWN) ? ev.key.keysym.sym : SDLK_UNKNOWN;
-                if (ev.type == SDL_KEYDOWN && k == SDLK_F11 && (ev.key.keysym.mod & KMOD_SHIFT)) {
-                    if (!ev.key.repeat)
-                        sdl_cycle_display_mode((ev.key.keysym.mod & KMOD_CTRL) ? -1 : 1);
-                    dirty = 1;
-                    continue;
-                }
                 if (ev.type == SDL_KEYDOWN && sdl_is_fullscreen_key(k, ev.key.keysym.mod)) {
                     if (!ev.key.repeat) sdl_toggle_fullscreen(s->win);
                     dirty = 1;
@@ -7514,6 +7768,110 @@ static void sdl_side_display_name(const realmrun_frontend_session *fs,
         if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
 }
 
+typedef struct {
+    const realmrun_game *game;
+    const realmrun_hud_view_model *hud;
+} sdl_panel_names;
+
+static const char *sdl_panel_unit_name(uint8_t kind, void *user)
+{
+    const sdl_panel_names *names = user;
+    int hero = realmrun_game_unit_hero_id(names->game, kind);
+    if (hero >= 0)
+        return names->game->heroes[hero].name;
+    return kind < REALMRUN_HUD_MAX_UNIT_KINDS ? names->hud->unit_kind_name[kind] : NULL;
+}
+
+static void sdl_remember_current_human(const realmrun_frontend_session *fs)
+{
+    const realmrun_game *game = &fs->session.game;
+    int current = game->current;
+    if (current > 0 && current < game->side_count && game->sides[current].active &&
+        !sdl_is_side_ai(fs, current))
+        last_human_side = current;
+}
+
+static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
+                                  const realmrun_frontend_session *fs,
+                                  const realmrun_hud_view_model *hud,
+                                  int out_w, int out_h, const SDL_Rect *dst,
+                                  const realmrun_net_mp *net)
+{
+    if (!fs || !fs->opened)
+        return;
+    const realmrun_game *game = &fs->session.game;
+    char side_labels[REALMRUN_GAME_MAX_SIDES][32];
+    const char *side_names[REALMRUN_GAME_MAX_SIDES];
+    uint8_t side_rgb[REALMRUN_GAME_MAX_SIDES][3];
+    for (int i = 0; i < REALMRUN_GAME_MAX_SIDES; i++) {
+        sdl_side_display_name(fs, i, side_labels[i], sizeof side_labels[i]);
+        side_names[i] = side_labels[i];
+        if (i < game->side_count)
+            memcpy(side_rgb[i], fb->palette + 3u * hud->side_colour[i], sizeof side_rgb[i]);
+        else
+            memset(side_rgb[i], 144, sizeof side_rgb[i]);
+    }
+    if (game->turn < g_panel_protocol.last_turn)
+        rr_protocol_reset(&g_panel_protocol);
+    int viewer_side = net->local_side;
+    if (net->mode == REALMRUN_NET_NONE) {
+        sdl_remember_current_human(fs);
+        viewer_side = last_human_side;
+        if (viewer_side < 1 || viewer_side >= game->side_count ||
+            !game->sides[viewer_side].active || sdl_is_side_ai(fs, viewer_side)) {
+            viewer_side = REALMRUN_GAME_MAX_SIDES;
+            for (int i = 1; i < game->side_count; ++i) {
+                if (game->sides[i].active && !sdl_is_side_ai(fs, i)) {
+                    viewer_side = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (viewer_side < 1 || viewer_side >= game->side_count ||
+        !game->sides[viewer_side].active || sdl_is_side_ai(fs, viewer_side))
+        viewer_side = REALMRUN_GAME_MAX_SIDES;
+    if (viewer_side < REALMRUN_GAME_MAX_SIDES)
+        rr_protocol_observe(&g_panel_protocol, game, side_names, viewer_side);
+    else
+        rr_protocol_reset(&g_panel_protocol);
+
+    rr_rect left, right;
+    int scale;
+    if (g_rotation != REALMRUN_ROT_0 || !g_active_options.side_panels ||
+        (int64_t)out_w * 3 <= (int64_t)out_h * 4 ||
+        !rr_sidepanel_layout(out_w, out_h, dst->x, dst->y, dst->w, dst->h,
+                             &left, &right, &scale))
+        return;
+
+    int selected = hud->selected_stack_index;
+    int side = game->current;
+    if (selected >= 0 && selected < REALMRUN_STACK_POOL && game->stacks.stacks[selected].used)
+        side = game->stacks.stacks[selected].side;
+    else
+        selected = -1;
+    const char *side_name = side >= 0 && side < REALMRUN_GAME_MAX_SIDES ? side_names[side] : NULL;
+    sdl_panel_names unit_names = {game, hud};
+    sdl_pixel_texture *panels[] = {&g_panel_left, &g_panel_right};
+    const rr_rect rects[] = {left, right};
+    for (int i = 0; i < 2; i++) {
+        sdl_pixel_texture *panel = panels[i];
+        rr_rect r = rects[i];
+        if (!sdl_pixel_texture_prepare(panel, ren, r.w / scale, r.h / scale,
+                                       SDL_PIXELFORMAT_ABGR8888, SDL_ScaleModeNearest))
+            continue;
+        if (i == 0)
+            rr_sidepanel_draw_units(panel->pixels, panel->w, panel->h, game, selected,
+                                    viewer_side, side_name, sdl_panel_unit_name, &unit_names, side_rgb);
+        else
+            rr_sidepanel_draw_protocol(panel->pixels, panel->w, panel->h, &g_panel_protocol, side_rgb);
+        if (SDL_UpdateTexture(panel->texture, NULL, panel->pixels, panel->w * 4) == 0) {
+            SDL_Rect dest = {r.x, r.y, r.w, r.h};
+            SDL_RenderCopy(ren, panel->texture, NULL, &dest);
+        }
+    }
+}
+
 static void sdl_fb_text_outlined(game_fb *fb, int x, int y,
                                  const char *s, uint8_t fg, uint8_t out_col)
 {
@@ -8948,6 +9306,7 @@ static void sdl_run_end_turn_with_ai_camera(sdl_surface *surf,
     g_ai_battle_ctx.quit_requested = 0;
     if (!fs || !fs->opened)
         return;
+    sdl_remember_current_human(fs);
     if (!surf || !surf->fb || !hud) {
         realmrun_frontend_session_end_turn(fs);
         return;
@@ -14511,6 +14870,8 @@ static void sdl_handle_session_click(sdl_surface *surf,
         } else if (hud->dialog.kind == REALMRUN_HUD_MODAL_OPTIONS) {
             int ox = REALMRUN_HUD_DLG_MED_X;
             int oy = REALMRUN_HUD_DLG_MED_Y;
+            int rows = hud->dialog.options_page ? REALMRUN_HUD_OPT_ROW_COUNT : REALMRUN_HUD_OPT_AUDIO_ROWS;
+            int row_y = oy + REALMRUN_HUD_OPT_ROW_Y;
             if (gy >= oy + 40 && gy < oy + 62) {
                 if ((gx >= ox + 30 && gx < ox + 258) ||
                     (gx >= ox + 260 && gx < ox + 488)) {
@@ -14520,8 +14881,8 @@ static void sdl_handle_session_click(sdl_surface *surf,
                     return;
                 }
             } else if (gx >= ox + 24 && gx < ox + REALMRUN_HUD_DLG_MED_W - 24 &&
-                       gy >= oy + 64 && gy < oy + 64 + REALMRUN_HUD_OPT_ROW_COUNT * 22) {
-                int r = (gy - (oy + 64)) / 22;
+                       gy >= row_y && gy < row_y + rows * REALMRUN_HUD_OPT_ROW_H) {
+                int r = (gy - row_y) / REALMRUN_HUD_OPT_ROW_H;
                 if (r >= 0 && r < REALMRUN_HUD_OPT_ROW_COUNT) {
                     hud->dialog.selected_slot = r;
                     if (hud->dialog.options_page == 0 && r < 3 && gx >= ox + 240 && gx <= ox + 400) {
@@ -15638,6 +15999,15 @@ static void sdl_loop_cleanup(const sdl_surface *surf, uint8_t *pixels)
     free(pixels);
     free(surf->fb);
     free(surf->scratch);
+    sdl_pixel_texture_free(&g_panel_left);
+    sdl_pixel_texture_free(&g_panel_right);
+    sdl_pixel_texture_free(&g_xbr_output);
+    free(g_xbr_source);
+    g_xbr_source = NULL;
+    g_xbr_source_capacity = 0;
+    g_xbr_valid = 0;
+    g_curved_presented = 0;
+    g_present_tex = NULL;
     SDL_DestroyTexture(surf->tex);
     SDL_DestroyRenderer(surf->ren);
     SDL_DestroyWindow(surf->win);
@@ -16010,6 +16380,8 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
     g_synced_w3cp_core = -1;
     g_rotation = opts->rotation;
     sdl_ensure_active_options(opts);
+    fprintf(stderr, "realmrun: display=%s side_panels=%d\n",
+            realmrun_display_mode_name(g_active_options.display_mode), g_active_options.side_panels);
     realmrun_frontend_session setup_fs;
     realmrun_seats setup_seats;
     memset(&setup_fs, 0, sizeof(setup_fs));
@@ -16109,7 +16481,10 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
     SDL_SetTextureScaleMode(tex, opts->fit == REALMRUN_FIT_LINEAR
                                ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
     g_present_tex = tex;
-    if (opts->fit == REALMRUN_FIT_NEAREST)
+    g_applied_display_mode = g_active_options.display_mode;
+    if (opts->fit == REALMRUN_FIT_NEAREST ||
+        realmrun_options_display_curved(&g_active_options) ||
+        realmrun_options_display_xbr(&g_active_options))
         sdl_apply_display_filter();
 
     uint32_t *scratch = malloc((size_t)game_w * game_h * 4);
@@ -16119,6 +16494,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         free(pixels);
         free(fb);
         free(scratch);
+        g_present_tex = NULL;
         SDL_DestroyTexture(tex);
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
@@ -16171,6 +16547,8 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
      * re-initialised on every pass, so the backward jump is a fresh open. */
 reopen_episode:
     sdl_reset_march();
+    rr_protocol_reset(&g_panel_protocol);
+    last_human_side = -1;
     surf.allied_notice_until = 0u;
     surf.allied_notice_seq = 0u;
     surf.allied_notice_timed = 0;
@@ -16853,7 +17231,7 @@ reopen_episode:
                     if (ev.type != SDL_MOUSEMOTION && ev.type != SDL_CONTROLLERAXISMOTION)
                         g_hover_world_epoch++;
                     if (g_quit_requested) { running = 0; break; }
-                    if (sdl_display_combo(&ev)) {
+                    if (sdl_display_shortcut(&ev)) {
                         realmrun_redraw_mark_all(&rd);
                         continue;
                     }
@@ -17058,11 +17436,6 @@ reopen_episode:
                         const int alt = (mod & KMOD_ALT) != 0;
                         const int repeat = ev.key.repeat != 0;
                         const SDL_Keycode sym = ev.key.keysym.sym;
-                        if (sym == SDLK_F11 && shift) {
-                            if (!repeat) sdl_cycle_display_mode(ctrl ? -1 : 1);
-                            realmrun_redraw_mark_all(&rd);
-                            break;
-                        }
                         if (sdl_is_fullscreen_key(sym, ev.key.keysym.mod)) {
                             if (!repeat) sdl_toggle_fullscreen(win);
                             realmrun_redraw_mark_all(&rd);
@@ -18100,6 +18473,11 @@ reopen_episode:
                             }
                         }
                         break;
+                    case SDL_RENDER_DEVICE_RESET:
+                    case SDL_RENDER_TARGETS_RESET:
+                        sdl_reset_framebuffer_texture(&surf);
+                        realmrun_redraw_mark_all(&rd);
+                        break;
                     case SDL_WINDOWEVENT:
                         sdl_handle_window_options(win, opts->audio, &ev.window);
                         switch (ev.window.event) {
@@ -18573,9 +18951,10 @@ reopen_episode:
 
         int upload_ok = 1;
         int banner_uploaded = 0;
+        uint64_t uploads_before = uploads;
         if (region.full) {
             realmrun_rect whole = { 0, 0, game_w, game_h };
-            if (upload_rect(tex, fb, whole, scratch) != 0)
+            if (upload_rect(surf.tex, fb, whole, scratch) != 0)
                 upload_ok = 0;
             else if (disband_banner_drawn &&
                      whole.x <= disband_bx && whole.y <= disband_by &&
@@ -18586,7 +18965,7 @@ reopen_episode:
         } else {
             for (int i = 0; i < region.nrects; i++) {
                 realmrun_rect rect = region.rects[i];
-                if (upload_rect(tex, fb, rect, scratch) != 0)
+                if (upload_rect(surf.tex, fb, rect, scratch) != 0)
                     upload_ok = 0;
                 else if (disband_banner_drawn &&
                          rect.x <= disband_bx && rect.y <= disband_by &&
@@ -18598,7 +18977,7 @@ reopen_episode:
         }
         if (disband_idx >= 0 && disband_active && banner_visible && !banner_uploaded) {
             realmrun_rect banner = { disband_bx, disband_by, disband_bw, disband_bh };
-            if (upload_rect(tex, fb, banner, scratch) != 0)
+            if (upload_rect(surf.tex, fb, banner, scratch) != 0)
                 upload_ok = 0;
             else
                 banner_uploaded = 1;
@@ -18607,8 +18986,10 @@ reopen_episode:
 
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         int clear_rc = SDL_RenderClear(ren);
-        int copy_rc = sdl_copy_frame(ren, tex, &dst);
+        SDL_Texture *frame_tex = sdl_frame_texture(ren, surf.tex, fb, uploads != uploads_before);
+        int copy_rc = sdl_copy_frame(ren, frame_tex, &dst);
         sdl_draw_crt_scanlines(ren, &dst, g_active_options.crt_scanlines);
+        sdl_draw_side_panels(ren, fb, opts->session, &hud, out_w, out_h, &dst, &net);
         int flush_rc = 0;
 #if SDL_VERSION_ATLEAST(2, 0, 10)
         flush_rc = SDL_RenderFlush(ren);

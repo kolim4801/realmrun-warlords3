@@ -23,7 +23,29 @@ FULLSCREEN="on"
 MAKE_LAUNCHER=1
 GAME_DIR=""
 COVER_OVERWRITE=0
-DISPLAY_MODE="crt"
+DISPLAY_MODE=""
+PANELS=""
+
+usage() {
+    cat <<'EOF'
+Usage: ./install [--gog-installer setup_warlords_iii_*.exe | --original /path/to/Warlords3]
+                 [--w3cp on|off] [--w3cp-tweaks on|off] [--coop on|off] [--fullscreen on|off] [--no-launcher]
+                 [--game-dir /path/to/console/game/folder] [--cover-overwrite]
+  --game-dir         Console game folder (the one holding launch.sh, e.g. the VIM1S
+                     /mnt/games/games/Warlords3-Frontier) that receives cover.png.
+                     Default: the game data folder, if it holds a launch.sh.
+  --cover-overwrite  Replace an existing, different cover.png there (default: keep it).
+  --display MODE     Display filter: linear | sharp | integer | crt (default) | curved | xbr.
+                     Shift+F11 cycles display filters in game.
+  --panels on|off    Widescreen side panels (default: on).
+EOF
+}
+
+usage_error() {
+    printf 'ERROR: %s requires a value from %s.\n' "$1" "$2" >&2
+    usage >&2
+    exit 2
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,19 +59,17 @@ while [ $# -gt 0 ]; do
         --no-launcher) MAKE_LAUNCHER=0; shift ;;
         --game-dir) GAME_DIR="${2:-}"; shift 2 ;;
         --cover-overwrite) COVER_OVERWRITE=1; shift ;;
-        --display) DISPLAY_MODE="${2:-crt}"; shift 2 ;;
-        -h|--help)
-            cat <<'EOF'
-Usage: ./install [--gog-installer setup_warlords_iii_*.exe | --original /path/to/Warlords3]
-                 [--w3cp on|off] [--w3cp-tweaks on|off] [--coop on|off] [--fullscreen on|off] [--no-launcher]
-                 [--game-dir /path/to/console/game/folder] [--cover-overwrite]
-  --game-dir         Console game folder (the one holding launch.sh, e.g. the VIM1S
-                     /mnt/games/games/Warlords3-Frontier) that receives cover.png.
-                     Default: the game data folder, if it holds a launch.sh.
-  --cover-overwrite  Replace an existing, different cover.png there (default: keep it).
-  --display MODE     Display filter: crt (default) | linear | sharp | integer. Shift+F11 cycles in game.
-EOF
-            exit 0 ;;
+        --display)
+            case "${2-}" in
+                linear|sharp|integer|crt|curved|xbr) DISPLAY_MODE="$2"; shift 2 ;;
+                *) usage_error "$1" 'linear|sharp|integer|crt|curved|xbr' ;;
+            esac ;;
+        --panels)
+            case "${2-}" in
+                on|off) PANELS="$2"; shift 2 ;;
+                *) usage_error "$1" 'on|off' ;;
+            esac ;;
+        -h|--help) usage; exit 0 ;;
         *) printf "Warning: ignoring unknown option %s\n" "$1"; shift ;;
     esac
 done
@@ -193,24 +213,127 @@ if [ -n "$COVER_SRC" ] && [ -f "$COVER_SRC" ]; then
 fi
 [ -n "$COVER_DL" ] && rm -f -- "$COVER_DL"
 
-# 2c. Display filter -> engine options.toml (display_mode / scale_mode / crt_scanlines)
-case "$DISPLAY_MODE" in
-    linear)  DM_N=0; DM_SCALE=0; DM_CRT=0 ;;
-    sharp)   DM_N=1; DM_SCALE=0; DM_CRT=0 ;;
-    integer) DM_N=2; DM_SCALE=1; DM_CRT=0 ;;
-    *)       DISPLAY_MODE=crt; DM_N=3; DM_SCALE=0; DM_CRT=1 ;;
-esac
+# 2c. Display preferences -> engine options.toml
 OPT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/realmrun"
 OPT_FILE="$OPT_DIR/options.toml"
 mkdir -p "$OPT_DIR"
+reject_options_symlink() {
+    if [ -L "$OPT_FILE" ]; then
+        printf 'ERROR: Refusing to write symlinked options file: %s\n' "$OPT_FILE" >&2
+        exit 1
+    fi
+}
+reject_options_symlink
+OPT_SOURCE=/dev/null
 if [ -f "$OPT_FILE" ]; then
-    grep -vE '^(display_mode|scale_mode|crt_scanlines)[[:space:]]*=' "$OPT_FILE" > "$OPT_FILE.new" || true
-else
-    : > "$OPT_FILE.new"
+    OPT_SOURCE="$OPT_FILE"
 fi
-printf 'display_mode = %s\nscale_mode = %s\ncrt_scanlines = %s\n' "$DM_N" "$DM_SCALE" "$DM_CRT" >> "$OPT_FILE.new"
-mv -f "$OPT_FILE.new" "$OPT_FILE"
-printf "Display filter: %s (Shift+F11 cycles Linear/Sharp/Integer 2x/CRT; gamepad Back+LB/RB)\n" "$DISPLAY_MODE"
+# Share root-key matching and multiline value tracking between probe and rewrite.
+OPT_MULTILINE_AWK='
+    function option_key(line, key) {
+        return line ~ ("^[[:space:]]*(" key "|\"" key "\"|\047" key "\047)[[:space:]]*=")
+    }
+    function inside_multiline(line,    inside, token) {
+        inside = multiline != "" || array_depth > 0
+        while (length(line)) {
+            if (multiline == "basic") {
+                if (!match(line, /\\.|"""["]?["]?/)) break
+                if (substr(line, RSTART, 1) == "\"") multiline = ""
+            } else if (multiline == "literal") {
+                if (!match(line, /\047\047\047\047?\047?/)) break
+                multiline = ""
+            } else {
+                if (!match(line, /"""|\047\047\047|"([^"\\]|\\.)*"|\047[^\047]*\047|\[|\]|#/)) break
+                token = substr(line, RSTART, RLENGTH)
+                if (token == "#") break
+                if (token == "\"\"\"") multiline = "basic"
+                if (token == "\047\047\047") multiline = "literal"
+                if (token == "[") array_depth++
+                if (token == "]" && array_depth > 0) array_depth--
+            }
+            line = substr(line, RSTART + RLENGTH)
+        }
+        return inside
+    }
+'
+has_top_level_option() {
+    awk -v key="$1" "$OPT_MULTILINE_AWK"'
+        inside_multiline($0) { next }
+        /^[[:space:]]*\[.*\][[:space:]]*(#.*)?$/ { exit }
+        option_key($0, key) { found = 1; exit }
+        END { exit !found }
+    ' "$OPT_SOURCE"
+}
+# Leave partial display settings for the engine's legacy preference handling.
+if [ -z "$DISPLAY_MODE" ] &&
+   ! has_top_level_option '(display_mode|scale_mode|crt_scanlines)'; then
+    DISPLAY_MODE=crt
+fi
+if [ -z "$PANELS" ] && ! has_top_level_option side_panels; then
+    PANELS=on
+fi
+if [ -n "$DISPLAY_MODE" ] || [ -n "$PANELS" ]; then
+    OPT_TMP=
+    cleanup_options() {
+        if [ -n "$OPT_TMP" ]; then rm -f -- "$OPT_TMP"; fi
+    }
+    trap cleanup_options 0
+    trap 'exit 1' HUP INT TERM
+    if ! OPT_TMP=$(mktemp "$OPT_DIR/.options.toml.XXXXXX" 2>/dev/null); then
+        OPT_TMP=
+        OPT_FALLBACK="$OPT_DIR/.options.toml.$$"
+        if ! (umask 077; set -C; : > "$OPT_FALLBACK"); then
+            printf 'ERROR: Could not create temporary options file in %s\n' "$OPT_DIR" >&2
+            exit 1
+        fi
+        OPT_TMP="$OPT_FALLBACK"
+    fi
+    if [ -n "$DISPLAY_MODE" ]; then
+        case "$DISPLAY_MODE" in
+            linear)  DM_N=0; DM_SCALE=0; DM_CRT=0 ;;
+            sharp)   DM_N=1; DM_SCALE=0; DM_CRT=0 ;;
+            integer) DM_N=2; DM_SCALE=1; DM_CRT=0 ;;
+            crt)     DM_N=3; DM_SCALE=0; DM_CRT=1 ;;
+            curved)  DM_N=4; DM_SCALE=0; DM_CRT=1 ;;
+            xbr)     DM_N=5; DM_SCALE=0; DM_CRT=0 ;;
+        esac
+    fi
+    if [ -n "$PANELS" ]; then
+        SIDE_PANELS=1; [ "$PANELS" = "off" ] && SIDE_PANELS=0
+    fi
+    awk -v display="$DISPLAY_MODE" -v panels="$PANELS" \
+        -v mode="${DM_N-}" -v scale="${DM_SCALE-}" -v crt="${DM_CRT-}" \
+        -v side_panels="${SIDE_PANELS-}" "$OPT_MULTILINE_AWK"'
+        function write_options() {
+            if (display)
+                printf "display_mode = %s\nscale_mode = %s\ncrt_scanlines = %s\n", mode, scale, crt
+            if (panels)
+                printf "side_panels = %s\n", side_panels
+        }
+        !in_table && inside_multiline($0) {
+            if (!replacing) print
+            next
+        }
+        !in_table && /^[[:space:]]*\[.*\][[:space:]]*(#.*)?$/ {
+            write_options()
+            in_table = 1
+        }
+        !in_table {
+            replacing = (display && option_key($0, "(display_mode|scale_mode|crt_scanlines)")) ||
+                        (panels && option_key($0, "side_panels"))
+            if (replacing) next
+        }
+        { print }
+        END { if (!in_table) write_options() }
+    ' "$OPT_SOURCE" > "$OPT_TMP"
+    reject_options_symlink
+    mv -fT -- "$OPT_TMP" "$OPT_FILE"
+    OPT_TMP=
+    trap - 0 HUP INT TERM
+    if [ -n "$DISPLAY_MODE" ]; then
+        printf "Display filter: %s (Shift+F11 cycles Linear/Sharp/Integer 2x/CRT/Curved CRT/xBR; gamepad Back+LB/RB)\n" "$DISPLAY_MODE"
+    fi
+fi
 
 # 3. Write configuration & settings
 W3CP_VAL=1; [ "$W3CP" = "off" ] && W3CP_VAL=0

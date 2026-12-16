@@ -6,7 +6,7 @@ usage() {
     printf '%s\n' 'Usage: tools/build-windows.sh [--version V] [--out DIR]'
 }
 
-ver=1.6.0
+ver=1.7.0
 out=dist-win64
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -194,7 +194,8 @@ keep it in your Downloads folder or pick its folder in the launcher - the bundle
 innoextract.exe unpacks the game data for you, no internet needed.
 
 Display filter (default: CRT scanlines, like our JA2 port):
-  Shift+F11 cycles Linear Smooth / Sharp Pixel / Integer 2x / CRT Scanlines
+  Shift+F11 cycles Linear Smooth / Sharp Pixel / Integer 2x / CRT Scanlines /
+  Curved CRT / xBR Smooth
   Ctrl+Shift+F11 cycles backwards; F11 or Alt+Enter toggles fullscreen
   Gamepad: hold Back (Select) and press RB / LB
   The choice is also in the in-game Options menu (F10) and saved automatically.

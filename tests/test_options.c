@@ -23,6 +23,7 @@ static void check_new_defaults(const realmrun_options *opt)
     CHECK(opt->win_w == 0);
     CHECK(opt->win_h == 0);
     CHECK(opt->win_maximized == 0);
+    CHECK(opt->side_panels == 1);
 }
 
 static void test_display_mode(void)
@@ -34,7 +35,11 @@ static void test_display_mode(void)
     /* Clamp */
     opt.display_mode = 99;
     realmrun_options_clamp(&opt);
-    CHECK(opt.display_mode == REALMRUN_DISPLAY_COUNT - 1);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_CRT);
+    opt.crt_scanlines = 0;
+    opt.display_mode = 99;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_XBR);
     opt.display_mode = -5;
     opt.scale_mode = REALMRUN_SCALE_FIT;
     opt.crt_scanlines = 0;
@@ -62,6 +67,34 @@ static void test_display_mode(void)
     CHECK(opt.scale_mode == REALMRUN_SCALE_FIT);
     CHECK(opt.crt_scanlines == 1);
 
+    opt.display_mode = REALMRUN_DISPLAY_CURVED;
+    opt.scale_mode = REALMRUN_SCALE_INTEGER;
+    opt.crt_scanlines = 0;
+    realmrun_options_apply_display_mode(&opt);
+    CHECK(opt.scale_mode == REALMRUN_SCALE_FIT);
+    CHECK(opt.crt_scanlines == 1);
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_CURVED);
+    opt.crt_scanlines = 0;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_SHARP);
+    opt.display_mode = REALMRUN_DISPLAY_CURVED;
+    opt.scale_mode = REALMRUN_SCALE_INTEGER;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_INTEGER2X);
+
+    opt.display_mode = REALMRUN_DISPLAY_XBR;
+    opt.crt_scanlines = 1;
+    realmrun_options_apply_display_mode(&opt);
+    CHECK(opt.scale_mode == REALMRUN_SCALE_FIT);
+    CHECK(opt.crt_scanlines == 0);
+    opt.scale_mode = REALMRUN_SCALE_BORDERLESS;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_XBR);
+    opt.scale_mode = REALMRUN_SCALE_INTEGER;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_INTEGER2X);
+
     /* display_nearest */
     opt.display_mode = REALMRUN_DISPLAY_LINEAR;
     CHECK(realmrun_options_display_nearest(&opt) == 0);
@@ -71,12 +104,24 @@ static void test_display_mode(void)
     CHECK(realmrun_options_display_nearest(&opt) == 1);
     opt.display_mode = REALMRUN_DISPLAY_CRT;
     CHECK(realmrun_options_display_nearest(&opt) == 0);
+    CHECK(realmrun_options_display_xbr(&opt) == 0);
+    CHECK(realmrun_options_display_curved(&opt) == 0);
+    opt.display_mode = REALMRUN_DISPLAY_CURVED;
+    CHECK(realmrun_options_display_nearest(&opt) == 0);
+    CHECK(realmrun_options_display_xbr(&opt) == 0);
+    CHECK(realmrun_options_display_curved(&opt) == 1);
+    opt.display_mode = REALMRUN_DISPLAY_XBR;
+    CHECK(realmrun_options_display_nearest(&opt) == 1);
+    CHECK(realmrun_options_display_xbr(&opt) == 1);
+    CHECK(realmrun_options_display_curved(&opt) == 0);
 
     /* Names */
     CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_LINEAR), "Linear Smooth") == 0);
     CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_SHARP), "Sharp Pixel") == 0);
     CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_INTEGER2X), "Integer 2x") == 0);
     CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_CRT), "CRT Scanlines") == 0);
+    CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_CURVED), "Curved CRT") == 0);
+    CHECK(strcmp(realmrun_display_mode_name(REALMRUN_DISPLAY_XBR), "xBR Smooth") == 0);
 
     /* Round trip */
     const char *tmp_path = "test_display_mode.toml";
@@ -87,6 +132,17 @@ static void test_display_mode(void)
     realmrun_options loaded;
     CHECK(realmrun_options_load(&loaded, tmp_path) == REALMRUN_OK);
     CHECK(loaded.display_mode == REALMRUN_DISPLAY_INTEGER2X);
+    opt.side_panels = 0;
+    for (int mode = REALMRUN_DISPLAY_CURVED; mode <= REALMRUN_DISPLAY_XBR; ++mode) {
+        opt.display_mode = mode;
+        realmrun_options_apply_display_mode(&opt);
+        CHECK(realmrun_options_save(&opt, tmp_path) == REALMRUN_OK);
+        CHECK(realmrun_options_load(&loaded, tmp_path) == REALMRUN_OK);
+        CHECK(loaded.display_mode == mode);
+        CHECK(loaded.scale_mode == REALMRUN_SCALE_FIT);
+        CHECK(loaded.crt_scanlines == (mode == REALMRUN_DISPLAY_CURVED));
+        CHECK(loaded.side_panels == 0);
+    }
     unlink(tmp_path);
 
     /* Legacy loading */
@@ -167,6 +223,7 @@ int main(void)
     opt.win_w = 99999;
     opt.win_h = -9;
     opt.win_maximized = 99999;
+    opt.side_panels = 9;
     realmrun_options_clamp(&opt);
     CHECK(opt.scale_mode == REALMRUN_SCALE_COUNT - 1);
     CHECK(opt.crt_scanlines == 0);
@@ -179,11 +236,14 @@ int main(void)
     CHECK(opt.win_w == 7680);
     CHECK(opt.win_h == 0);
     CHECK(opt.win_maximized == 1);
+    CHECK(opt.side_panels == 1);
     opt.win_w = 1;
     opt.win_h = 1;
+    opt.side_panels = -9;
     realmrun_options_clamp(&opt);
     CHECK(opt.win_w == 640);
     CHECK(opt.win_h == 480);
+    CHECK(opt.side_panels == 0);
     opt.win_w = -1;
     opt.win_h = 99999;
     realmrun_options_clamp(&opt);

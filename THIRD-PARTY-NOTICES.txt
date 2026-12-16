@@ -68,6 +68,13 @@ Components linked or used by the build
                                 |                              | docs/CREDITS.md). Not in this archive.
 
 
+Algorithm credits
+-----------------
+
+  Hyllian's xBR algorithm (MIT). realmrun's src/platform/xbr_cpu.c is an
+  independent CPU implementation in the style of xBR level 2 (lv2).
+
+
 Planned / not used in this build
 ---------------------------------
 

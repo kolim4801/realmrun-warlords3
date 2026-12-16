@@ -467,7 +467,7 @@ int realmrun_game_stack_visible_to(const realmrun_game *g, const realmrun_stack 
     return 0;
 }
 
-static int side_is_allied(const realmrun_game *g, int viewer_side, int other_side)
+int realmrun_game_sides_allied(const realmrun_game *g, int viewer_side, int other_side)
 {
     if (!g || !g->fog.ally_matrix || viewer_side < 0 || viewer_side >= g->fog.side_count ||
         other_side < 0 || other_side >= g->fog.side_count)
@@ -2006,7 +2006,7 @@ realmrun_err realmrun_game_rebuild_city(realmrun_game *g, int city_index, int si
         const realmrun_stack *s = realmrun_stack_at_const(&g->stacks, i);
         if (s && s->count > 0 && s->x >= c->x && s->x <= c->x + 1u && s->y >= c->y && s->y <= c->y + 1u) {
             if (s->side != side) {
-                int allied = side_is_allied(g, side, s->side);
+                int allied = realmrun_game_sides_allied(g, side, s->side);
                 if (realmrun_game_stack_visible_to(g, s, side, allied))
                     has_vis_blocker = 1;
                 else
@@ -3069,7 +3069,7 @@ realmrun_err realmrun_game_cast_spell_rng(realmrun_game *g, int side, int hero_i
         int cnt = 0;
         for (int i = 0; i < REALMRUN_STACK_POOL; i++) {
             const realmrun_stack *s = realmrun_stack_at_const(&g->stacks, i);
-            if (!s || s->side == side || side_is_allied(g, side, s->side) || !s->summoned) continue;
+            if (!s || s->side == side || realmrun_game_sides_allied(g, side, s->side) || !s->summoned) continue;
             if (tile_chebyshev_dist(s->x, s->y, target_x, target_y) >
                 (unsigned)res->banish_range)
                 continue;
@@ -3097,7 +3097,7 @@ realmrun_err realmrun_game_cast_spell_rng(realmrun_game *g, int side, int hero_i
     if (res->has_shatter) {
         for (int i = 0; i < REALMRUN_STACK_POOL; i++) {
             realmrun_stack *s = realmrun_stack_at(&g->stacks, i);
-            if (!s || s->side == side || side_is_allied(g, side, s->side)) continue;
+            if (!s || s->side == side || realmrun_game_sides_allied(g, side, s->side)) continue;
             if (tile_chebyshev_dist(s->x, s->y, target_x, target_y) >
                 (unsigned)res->shatter_range)
                 continue;
@@ -3129,7 +3129,7 @@ realmrun_err realmrun_game_cast_spell_rng(realmrun_game *g, int side, int hero_i
         uint64_t disp_mask[REALMRUN_STACK_POOL / 64] = {0};
         for (int i = 0; i < REALMRUN_STACK_POOL; i++) {
             const realmrun_stack *s = realmrun_stack_at_const(&g->stacks, i);
-            if (!s || s->side == side || side_is_allied(g, side, s->side)) continue;
+            if (!s || s->side == side || realmrun_game_sides_allied(g, side, s->side)) continue;
             if (tile_chebyshev_dist(s->x, s->y, target_x, target_y) >
                 (unsigned)res->dispel_range)
                 continue;
@@ -3227,7 +3227,7 @@ realmrun_err realmrun_game_cast_spell_rng(realmrun_game *g, int side, int hero_i
 		    break;
 		default: break;
 		}
-	    } else if (!side_is_allied(g, side, s->side) &&
+	    } else if (!realmrun_game_sides_allied(g, side, s->side) &&
                        realmrun_game_stack_visible_to(g, s, side, 0)) {
 		switch (code) {
 		case REALMRUN_EFFECT_ENEMY_CURSE: case REALMRUN_EFFECT_ENEMY_DISEASE: s->ench_mask |= REALMRUN_ENCH_CURSE;
@@ -3263,7 +3263,7 @@ realmrun_err realmrun_game_cast_spell_rng(realmrun_game *g, int side, int hero_i
 			defence += amt;
 			c->defence = (uint8_t)(defence > 255 ? 255 : defence);
 		    }
-		} else if (c->side != side && !side_is_allied(g, side, c->side) &&
+		} else if (c->side != side && !realmrun_game_sides_allied(g, side, c->side) &&
                            (!g->fog.bits || realmrun_fog_visible(&g->fog, side, target_x, target_y))) {
 		    defence -= amt;
 		    c->defence = (uint8_t)(defence < 0 ? 0 : defence);
@@ -4016,7 +4016,7 @@ static int visible_foreign_stack_at(const realmrun_game *g, int side, unsigned x
     for (int i = 0; i < REALMRUN_STACK_POOL; i++) {
         const realmrun_stack *s = realmrun_stack_at_const(&g->stacks, i);
         if (!s || s->count <= 0 || s->side == side || s->x != x || s->y != y) continue;
-        int allied = side_is_allied(g, side, s->side);
+        int allied = realmrun_game_sides_allied(g, side, s->side);
         if (realmrun_game_stack_visible_to(g, s, side, allied))
             return i;
     }
@@ -4080,7 +4080,7 @@ realmrun_err realmrun_game_attack_siege(realmrun_game *g, int ai, unsigned tx, u
     if (di >= 0) {
         const realmrun_stack *d = realmrun_stack_at_const(&g->stacks, di);
         if (d) {
-            if (side_is_allied(g, g->current, d->side)) {
+            if (realmrun_game_sides_allied(g, g->current, d->side)) {
                 if (have) *atk = orig;
                 if (out) memset(out, 0, sizeof(*out));
                 return REALMRUN_E_INVALID;
@@ -4128,7 +4128,7 @@ realmrun_err realmrun_game_attack_siege(realmrun_game *g, int ai, unsigned tx, u
 		    const realmrun_stack *d = realmrun_stack_at_const(&g->stacks, ri);
 		    /* Intentionally engage only initial defender side ds so bystander or allied garrisons are never drawn into unintended war (see test_siege_skips_allied_defender). */
 		    if (!d || d->count <= 0 || d->side != ds || d->x != x || d->y != y) continue;
-		    int allied = side_is_allied(g, g->current, d->side);
+		    int allied = realmrun_game_sides_allied(g, g->current, d->side);
 		    if (realmrun_game_stack_visible_to(g, d, g->current, allied)) break;
 		}
 		if (ri == REALMRUN_STACK_POOL) continue;
@@ -4310,7 +4310,7 @@ static int visible_live_stack_at_tile(const realmrun_game *g, int viewer_side,
         const realmrun_stack *st = realmrun_stack_at_const(&g->stacks, i);
         if (!st || st->count <= 0 || st->x != x || st->y != y) continue;
         if (st->side == viewer_side) return i;
-        int allied = side_is_allied(g, viewer_side, st->side);
+        int allied = realmrun_game_sides_allied(g, viewer_side, st->side);
         if (realmrun_game_stack_visible_to(g, st, viewer_side, allied)) return i;
     }
     return -1;

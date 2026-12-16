@@ -1847,26 +1847,27 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
 
     if (hud->dialog.kind == REALMRUN_HUD_MODAL_OPTIONS) {
         realmrun_options *opt = hud_options_mut(hud);
+        int rows = hud->dialog.options_page ? REALMRUN_HUD_OPT_ROW_COUNT : REALMRUN_HUD_OPT_AUDIO_ROWS;
         int row = hud->dialog.selected_slot;
         if (row < 0) row = 0;
-        if (row >= REALMRUN_HUD_OPT_ROW_COUNT) row = REALMRUN_HUD_OPT_ROW_COUNT - 1;
+        if (row >= rows) row = rows - 1;
         switch (act) {
         case REALMRUN_HUD_ACT_OPTIONS_TAB:
             hud->dialog.options_page ^= 1;
-            hud->dialog.selected_slot = row;
+            rows = hud->dialog.options_page ? REALMRUN_HUD_OPT_ROW_COUNT : REALMRUN_HUD_OPT_AUDIO_ROWS;
+            hud->dialog.selected_slot = hud_clamp_i(hud->dialog.selected_slot, 0, rows - 1);
             hud_mark_modal_rect(hud, REALMRUN_HUD_DLG_MED_X, REALMRUN_HUD_DLG_MED_Y,
                                 REALMRUN_HUD_DLG_MED_W, REALMRUN_HUD_DLG_MED_H);
             if (out_res) *out_res = REALMRUN_HUD_RES_REDRAW;
             return REALMRUN_OK;
         case REALMRUN_HUD_ACT_UP:
-            hud->dialog.selected_slot =
-                (row + REALMRUN_HUD_OPT_ROW_COUNT - 1) % REALMRUN_HUD_OPT_ROW_COUNT;
+            hud->dialog.selected_slot = (row + rows - 1) % rows;
             hud_mark_modal_rect(hud, REALMRUN_HUD_DLG_MED_X, REALMRUN_HUD_DLG_MED_Y,
                                 REALMRUN_HUD_DLG_MED_W, REALMRUN_HUD_DLG_MED_H);
             if (out_res) *out_res = REALMRUN_HUD_RES_REDRAW;
             return REALMRUN_OK;
         case REALMRUN_HUD_ACT_DOWN:
-            hud->dialog.selected_slot = (row + 1) % REALMRUN_HUD_OPT_ROW_COUNT;
+            hud->dialog.selected_slot = (row + 1) % rows;
             hud_mark_modal_rect(hud, REALMRUN_HUD_DLG_MED_X, REALMRUN_HUD_DLG_MED_Y,
                                 REALMRUN_HUD_DLG_MED_W, REALMRUN_HUD_DLG_MED_H);
             if (out_res) *out_res = REALMRUN_HUD_RES_REDRAW;
@@ -1899,6 +1900,11 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                     case 6: opt->end_turn_confirm ^= 1; break;
                     case 7: opt->hover_tooltips ^= 1; break;
                     case 8: opt->ruleset_profile = (opt->ruleset_profile + d + REALMRUN_RULESET_COUNT) % REALMRUN_RULESET_COUNT; break;
+                    case 9:
+                        opt->display_mode = (opt->display_mode + d + REALMRUN_DISPLAY_COUNT) % REALMRUN_DISPLAY_COUNT;
+                        realmrun_options_apply_display_mode(opt);
+                        break;
+                    case 10: opt->side_panels ^= 1; break;
                     default: break;
                     }
                 }
@@ -5611,7 +5617,8 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
         }, {
             "Display Scaling", "CRT Scanlines", "Tactical Tile Grid",
             "Move Path Arrows", "Edge Map Scroll", "Mute When Unfocused",
-            "End-Turn Confirm", "Hover Tooltips", "Ruleset Profile"
+            "End-Turn Confirm", "Hover Tooltips", "Ruleset Profile",
+            "Display Filter", "Side Panels"
         }
     };
     static const char *const k_speeds[] = { "Slow", "Normal", "Fast", "Instant" };
@@ -5639,19 +5646,22 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
             [6] = k_autos[hud_clamp_i(opt->autosave, 0, REALMRUN_AUTOSAVE_COUNT - 1)]
         }, {
             [0] = k_scales[hud_clamp_i(opt->scale_mode, 0, REALMRUN_SCALE_COUNT - 1)],
-            [8] = k_rulesets[hud_clamp_i(opt->ruleset_profile, 0, REALMRUN_RULESET_COUNT - 1)]
+            [8] = k_rulesets[hud_clamp_i(opt->ruleset_profile, 0, REALMRUN_RULESET_COUNT - 1)],
+            [9] = realmrun_display_mode_name(opt->display_mode)
         }
     };
     const int toggles[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_ROW_COUNT] = {
         { [7] = opt->w3cp_core, [8] = opt->w3cp_tweaks },
         { 0, opt->crt_scanlines, opt->show_grid, opt->show_arrows, opt->edge_scroll,
-          opt->mute_unfocused, opt->end_turn_confirm, opt->hover_tooltips }
+          opt->mute_unfocused, opt->end_turn_confirm, opt->hover_tooltips,
+          [10] = opt->side_panels }
     };
     const int volumes[] = { opt->master_vol, opt->sfx_vol, opt->music_vol };
 
     int sel = hud->dialog.selected_slot;
-    for (int r = 0; r < REALMRUN_HUD_OPT_ROW_COUNT; r++) {
-        int ry = dy + 66 + r * 22;
+    int rows = page ? REALMRUN_HUD_OPT_ROW_COUNT : REALMRUN_HUD_OPT_AUDIO_ROWS;
+    for (int r = 0; r < rows; r++) {
+        int ry = dy + REALMRUN_HUD_OPT_ROW_Y + 2 + r * REALMRUN_HUD_OPT_ROW_H;
         int is_sel = (r == sel);
         if (is_sel)
             hud_fb_frame(fb, dx + 24, ry - 2, dw - 48, 18, hud->gold_idx);

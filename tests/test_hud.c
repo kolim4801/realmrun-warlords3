@@ -2017,12 +2017,13 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     realmrun_hud_render(&hud, &fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
     CHECK(fb[tab_y * REALMRUN_HUD_FB_W + tab_x] == hud.gold_idx);
 
-    hud.dialog.selected_slot = REALMRUN_HUD_OPT_ROW_COUNT;
     CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_OPTIONS_TAB, &res) == REALMRUN_OK);
     CHECK(res == REALMRUN_HUD_RES_REDRAW);
     CHECK(hud.dialog.options_page == 1);
-    CHECK(hud.dialog.selected_slot == REALMRUN_HUD_OPT_ROW_COUNT - 1);
-    for (int row = 0; row < REALMRUN_HUD_OPT_ROW_COUNT; row++) {
+    CHECK(hud.dialog.selected_slot == REALMRUN_HUD_OPT_AUDIO_ROWS - 1);
+    for (int i = REALMRUN_HUD_OPT_AUDIO_ROWS - 1; i < REALMRUN_HUD_OPT_ROW_COUNT - 1; i++)
+        CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    for (int row = 0; row < REALMRUN_HUD_OPT_ROW_COUNT - 2; row++) {
         CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
         CHECK(hud.dialog.selected_slot == row);
         CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
@@ -2034,6 +2035,16 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(opt.edge_scroll == 0 && opt.mute_unfocused == 0 && opt.end_turn_confirm == 0);
     CHECK(opt.hover_tooltips == 0);
     CHECK(opt.ruleset_profile == REALMRUN_RULESET_FRONTIER);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.display_mode == REALMRUN_DISPLAY_CRT);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_CURVED && opt.crt_scanlines == 1);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(opt.display_mode == REALMRUN_DISPLAY_XBR && opt.crt_scanlines == 0);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.side_panels == 0);
     realmrun_hud_render(&hud, &fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
     CHECK(fb[tab_y * REALMRUN_HUD_FB_W + tab_x] == hud.frame);
     CHECK(fb[tab_y * REALMRUN_HUD_FB_W + tab_x + 230] == hud.gold_idx);

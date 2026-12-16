@@ -23,7 +23,7 @@
 #include <vector>
 
 #ifndef WARLORDS3_SETUP_VERSION
-#define WARLORDS3_SETUP_VERSION "1.6.0"
+#define WARLORDS3_SETUP_VERSION "1.7.0"
 #endif
 
 static const uint64_t FONT8X8[95] = {
@@ -55,6 +55,31 @@ static const uint64_t FONT8X8[95] = {
 
 static const int WIN_W = 860;
 static const int WIN_H = 520;
+static constexpr int CONTENT_X = 234;
+
+static constexpr struct DisplayPreset {
+    const char* label;
+    const char* argument;
+} DISPLAY_PRESETS[] = {
+    {"Linear", "linear"},
+    {"Sharp", "sharp"},
+    {"Integer 2x", "integer"},
+    {"CRT", "crt"},
+    {"Curved CRT", "curved"},
+    {"xBR", "xbr"},
+};
+static constexpr int DISPLAY_PRESET_COUNT = sizeof(DISPLAY_PRESETS) / sizeof(DISPLAY_PRESETS[0]);
+// Preset indices match the display_mode values in realmrun's options file.
+static constexpr int DISPLAY_SHARP = 1;
+static constexpr int DISPLAY_INTEGER = 2;
+static constexpr int DISPLAY_CRT = 3;
+static constexpr int DISPLAY_CURVED = 4;
+static constexpr int SCALE_INTEGER = 1;
+static constexpr SDL_Rect SIDE_PANELS_RECT = {CONTENT_X, 352, 596, 40};
+
+static SDL_Rect display_preset_rect(int index) {
+    return {CONTENT_X + (index % 3) * 202, 256 + (index / 3) * 48, 192, 40};
+}
 
 static void fill_rect(SDL_Renderer* r, int x, int y, int w, int h, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca = 255) {
     SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
@@ -247,7 +272,10 @@ struct WizardState {
     bool opt_fullscreen = true;
     bool opt_shortcuts = true;
     bool opt_launch_now = true;
-    int opt_display = 3; // 0 linear, 1 sharp, 2 integer 2x, 3 CRT (default, like the JA2 port)
+    int opt_display = DISPLAY_CRT;
+    bool opt_side_panels = true;
+    bool display_dirty = false;
+    bool side_panels_dirty = false;
     int focus = 0;
     int focus_key = -1;
     bool show_focus = false;
@@ -259,6 +287,90 @@ struct WizardState {
     std::vector<std::string> logs;
     std::string status_line = "Ready to install.";
     FileBrowserModal browser;
+
+    void load_display_options() {
+        const char* config = getenv("XDG_CONFIG_HOME");
+        const char* home = getenv("HOME");
+        if ((!config || !*config) && (!home || !*home)) return;
+        const std::string config_dir = config && *config ? config : std::string(home) + "/.config";
+        std::ifstream file(config_dir + "/realmrun/options.toml");
+        int display = -1;
+        int scale = 0;
+        bool crt = true;
+        char multiline_quote = '\0';
+        int array_depth = 0;
+        for (std::string line; std::getline(file, line); ) {
+            const bool inside_value = multiline_quote || array_depth > 0;
+            const auto first = line.find_first_not_of(" \t\r\n\f\v");
+            if (!inside_value && first != std::string::npos && line[first] == '[') break;
+            // Track strings and arrays before looking for root settings, as install does.
+            char quote = multiline_quote;
+            for (size_t i = 0; i < line.size(); ++i) {
+                const char c = line[i];
+                if (quote) {
+                    if (quote == '"' && c == '\\') {
+                        ++i;
+                    } else if (c == quote) {
+                        if (!multiline_quote) {
+                            quote = '\0';
+                        } else if (line.compare(i, 3, c == '"' ? "\"\"\"" : "'''") == 0) {
+                            quote = multiline_quote = '\0';
+                            i += 2;
+                            for (int extra = 0; extra < 2 && i + 1 < line.size() &&
+                                 line[i + 1] == c; ++extra) ++i;
+                        }
+                    }
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                    if (line.compare(i, 3, c == '"' ? "\"\"\"" : "'''") == 0) {
+                        multiline_quote = c;
+                        i += 2;
+                    }
+                } else if (c == '#') {
+                    line.resize(i);
+                    break;
+                } else if (c == '[') {
+                    ++array_depth;
+                } else if (c == ']' && array_depth > 0) {
+                    --array_depth;
+                }
+            }
+            if (inside_value) continue;
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::istringstream key_stream(line.substr(0, eq));
+            std::istringstream value_stream(line.substr(eq + 1));
+            std::string key, value, extra;
+            if (!(key_stream >> key) || key_stream >> extra ||
+                !(value_stream >> value) || value_stream >> extra) continue;
+            if (key.size() >= 2 && (key.front() == '"' || key.front() == '\'') &&
+                key.back() == key.front()) key = key.substr(1, key.size() - 2);
+
+            int setting;
+            if (value == "true" || value == "on") setting = 1;
+            else if (value == "false" || value == "off") setting = 0;
+            else {
+                std::istringstream number(value);
+                char trailing;
+                if (!(number >> setting) || number >> trailing) continue;
+            }
+
+            if (key == "display_mode") display = std::clamp(setting, 0, DISPLAY_PRESET_COUNT - 1);
+            else if (key == "crt_scanlines") crt = setting > 0;
+            else if (key == "scale_mode") scale = setting;
+            else if (key == "side_panels") opt_side_panels = setting > 0;
+        }
+        // Match realmrun_options_load / realmrun_options_clamp, including legacy files.
+        if (crt)
+            opt_display = display == DISPLAY_CURVED ? DISPLAY_CURVED : DISPLAY_CRT;
+        else if (scale == SCALE_INTEGER)
+            opt_display = DISPLAY_INTEGER;
+        else if (display < 0 || display == DISPLAY_INTEGER || display == DISPLAY_CRT ||
+                 display == DISPLAY_CURVED)
+            opt_display = DISPLAY_SHARP;
+        else
+            opt_display = display;
+    }
 
     void add_log(const std::string& line) {
         std::lock_guard<std::mutex> lk(log_mtx);
@@ -411,10 +523,10 @@ static void run_install_worker(WizardState* st) {
     cmd << "--w3cp-tweaks " << (st->opt_w3cp_tweaks ? "on " : "off ");
     cmd << "--coop " << (st->opt_coop ? "on " : "off ");
     cmd << "--fullscreen " << (st->opt_fullscreen ? "on " : "off ");
-    {
-        static const char* const k_dm[4] = {"linear", "sharp", "integer", "crt"};
-        cmd << "--display " << k_dm[st->opt_display & 3] << " ";
-    }
+    if (st->display_dirty)
+        cmd << "--display " << DISPLAY_PRESETS[st->opt_display].argument << " ";
+    if (st->side_panels_dirty)
+        cmd << "--panels " << (st->opt_side_panels ? "on " : "off ");
     if (!st->opt_shortcuts) cmd << "--no-launcher ";
     cmd << "2>&1";
 
@@ -458,7 +570,7 @@ static int nav_collect(const WizardState& st, int step, NavRect* t, int cap)
     auto add = [&](int x, int y, int w, int h) {
         if (n < cap) { t[n].x = x; t[n].y = y; t[n].w = w; t[n].h = h; ++n; }
     };
-    const int cx = 234;
+    const int cx = CONTENT_X;
     if (st.browser.active) {
         for (int i = 0; i < 11; ++i) {
             if (st.browser.scroll + i >= (int)st.browser.entries.size()) break;
@@ -471,7 +583,14 @@ static int nav_collect(const WizardState& st, int step, NavRect* t, int cap)
         return n;
     }
     if (step == 1) { add(cx, 166, 198, 40); add(cx + 208, 166, 214, 40); add(cx + 432, 166, 164, 40); }
-    if (step == 2) { for (int i = 0; i < 6; ++i) add(cx, 86 + i * 30, 560, 26); }
+    if (step == 2) {
+        for (int i = 0; i < 5; ++i) add(cx, 86 + i * 30, 560, 26);
+        for (int i = 0; i < DISPLAY_PRESET_COUNT; ++i) {
+            SDL_Rect rect = display_preset_rect(i);
+            add(rect.x, rect.y, rect.w, rect.h);
+        }
+        add(SIDE_PANELS_RECT.x, SIDE_PANELS_RECT.y, SIDE_PANELS_RECT.w, SIDE_PANELS_RECT.h);
+    }
     if (step == 4) add(cx, 286, 560, 26);
     if (step >= 1 && step <= 2) add(WIN_W - 330, WIN_H - 49, 96, 40);
     if (step != 3) add(WIN_W - 224, WIN_H - 49, 102, 40);
@@ -552,6 +671,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     WizardState state;
+    state.load_display_options();
     state.auto_detect_files();
 
     const char* shot_path = getenv("WARLORDS3_SETUP_SCREENSHOT");
@@ -689,7 +809,7 @@ int main(int argc, char** argv) {
         if (cur_step == 1 && state.gog_path.empty()) btn_next.enabled = false;
         if (cur_step == 3) btn_next.enabled = false;
 
-        int cx = 234;
+        int cx = CONTENT_X;
         if (state.browser.active) {
             draw_text(ren, cx, 18, state.browser.pick_dir ? "SELECT GAME FOLDER" : "SELECT GOG INSTALLER (.EXE)", 1, 245, 245, 250);
             std::string cdir = state.browser.cur_dir;
@@ -822,14 +942,6 @@ int main(int argc, char** argv) {
             draw_checkbox(ren, cx, 150, state.opt_coop, "Start in Campaign, Scenario & 1-8P Hotseat Co-op Setup (--setup)", mx, my);
             draw_checkbox(ren, cx, 180, state.opt_fullscreen, "Launch in Fullscreen Mode (--fullscreen, great on handhelds)", mx, my);
             draw_checkbox(ren, cx, 210, state.opt_shortcuts, "Create Desktop & Application Menu Shortcuts", mx, my);
-            {
-                static const char* const k_dnames[4] = {"Linear Smooth", "Sharp Pixel", "Integer 2x", "CRT Scanlines"};
-                bool dh = hit_box(mx, my, cx, 238, 560, 22);
-                fill_rect(ren, cx, 240, 16, 16, dh ? 45 : 32, dh ? 45 : 32, dh ? 60 : 44);
-                draw_rect(ren, cx, 240, 16, 16, 185, 115, 55);
-                draw_text(ren, cx + 24, 244, std::string("Display: ") + k_dnames[state.opt_display & 3] + " (A/click: change, Shift+F11 in game)", 1, 235, 235, 242);
-            }
-
             if (clicked) {
                 if (hit_box(mx, my, cx, 88, 560, 22)) {
                     state.opt_w3cp = !state.opt_w3cp;
@@ -841,16 +953,38 @@ int main(int argc, char** argv) {
                 else if (hit_box(mx, my, cx, 148, 560, 22)) state.opt_coop = !state.opt_coop;
                 else if (hit_box(mx, my, cx, 178, 560, 22)) state.opt_fullscreen = !state.opt_fullscreen;
                 else if (hit_box(mx, my, cx, 208, 560, 22)) state.opt_shortcuts = !state.opt_shortcuts;
-                else if (hit_box(mx, my, cx, 238, 560, 22)) state.opt_display = (state.opt_display + 1) & 3;
             }
 
-            fill_rect(ren, cx, 266, 596, 134, 30, 29, 44);
-            draw_rect(ren, cx, 266, 596, 134, 115, 72, 42);
-            draw_text(ren, cx + 14, 284, "SMART INPUT AUTO-DETECTION (BUILT IN):", 1, 220, 150, 90);
-            draw_text(ren, cx + 14, 306, "* Touchscreen: 2-tap path preview + drag-pan (pointer hidden)", 1, 210, 210, 224);
-            draw_text(ren, cx + 14, 326, "* Gamepad D-Pad & Stick: menu focus + live animated boots", 1, 210, 210, 224);
-            draw_text(ren, cx + 14, 352, "Install Location: ~/.local/share/warlords3-native-port", 1, 165, 195, 185);
-            draw_text(ren, cx + 14, 372, "Launcher Command: ~/.local/bin/warlords3-native-port", 1, 95, 200, 155);
+            draw_text(ren, cx, 238, "Display filter (Shift+F11 in game)", 1, 235, 235, 242);
+            const int selected_display = state.opt_display;
+            for (int i = 0; i < DISPLAY_PRESET_COUNT; ++i) {
+                SDL_Rect rect = display_preset_rect(i);
+                Button preset = {rect.x, rect.y, rect.w, rect.h, DISPLAY_PRESETS[i].label,
+                                 selected_display == i, true};
+                draw_button(ren, preset, mx, my);
+                if (clicked && hit_box(mx, my, rect.x, rect.y, rect.w, rect.h)) {
+                    state.opt_display = i;
+                    state.display_dirty = true;
+                }
+            }
+
+            const SDL_Rect& panels = SIDE_PANELS_RECT;
+            if (clicked && hit_box(mx, my, panels.x, panels.y, panels.w, panels.h)) {
+                state.opt_side_panels = !state.opt_side_panels;
+                state.side_panels_dirty = true;
+            }
+            Button panels_toggle = {panels.x, panels.y, panels.w, panels.h,
+                                    state.opt_side_panels ? "Side panels (widescreen) [On]"
+                                                          : "Side panels (widescreen) [Off]",
+                                    false, true};
+            draw_button(ren, panels_toggle, mx, my);
+
+            fill_rect(ren, cx, 400, 596, 56, 30, 29, 44);
+            draw_rect(ren, cx, 400, 596, 56, 115, 72, 42);
+            draw_text(ren, cx + 14, 406, "* Touchscreen: 2-tap path preview + drag-pan (pointer hidden)", 1, 210, 210, 224);
+            draw_text(ren, cx + 14, 418, "* Gamepad D-Pad & Stick: menu focus + live animated boots", 1, 210, 210, 224);
+            draw_text(ren, cx + 14, 430, "Install Location: ~/.local/share/warlords3-native-port", 1, 165, 195, 185);
+            draw_text(ren, cx + 14, 442, "Launcher Command: ~/.local/bin/warlords3-native-port", 1, 95, 200, 155);
         } else if (cur_step == 3) {
             draw_text(ren, cx, 18, "INSTALLING WARLORDS III NATIVE PORT", 1, 245, 245, 250);
             draw_text(ren, cx, 38, "Please wait while Setup extracts data and installs realmrun...", 1, 165, 165, 182);

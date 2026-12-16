@@ -425,6 +425,7 @@ unsigned realmrun_game_stack_sight(const realmrun_game *g,
 int realmrun_game_stack_visible_to(const realmrun_game *g,
                                    const realmrun_stack *s,
                                    int viewer_side, int allied);
+int realmrun_game_sides_allied(const realmrun_game *g, int viewer_side, int other_side);
 
 /* The side's unit-bonus layer (P2-CAMPAIGN-REWARD-APPLY); a shared all-zero
  * static for NULL / neutral side 0 / out-of-range ids, so callers can never

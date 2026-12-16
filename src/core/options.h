@@ -37,7 +37,9 @@ typedef enum {
     REALMRUN_DISPLAY_SHARP = 1,
     REALMRUN_DISPLAY_INTEGER2X = 2,
     REALMRUN_DISPLAY_CRT = 3,
-    REALMRUN_DISPLAY_COUNT = 4
+    REALMRUN_DISPLAY_CURVED = 4,
+    REALMRUN_DISPLAY_XBR = 5,
+    REALMRUN_DISPLAY_COUNT = 6
 } realmrun_display_mode;
 
 typedef enum {
@@ -84,6 +86,7 @@ typedef struct {
     int win_h;
     int win_maximized;
     int display_mode;
+    int side_panels;
 } realmrun_options;
 
 void realmrun_options_default(realmrun_options *o);
@@ -107,6 +110,8 @@ void realmrun_options_apply_codepatch(const realmrun_options *o,
 
 void realmrun_options_apply_display_mode(realmrun_options *o);
 int realmrun_options_display_nearest(const realmrun_options *o);
+int realmrun_options_display_xbr(const realmrun_options *o);
+int realmrun_options_display_curved(const realmrun_options *o);
 const char *realmrun_display_mode_name(int mode);
 
 #endif /* REALMRUN_OPTIONS_H */

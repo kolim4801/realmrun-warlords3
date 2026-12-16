@@ -5,7 +5,9 @@ add_library(realmrun_platform STATIC
     sdl_loop.c
     save_slots.c
     sdl_preset.c
+    sidepanel.c
     ttf_atlas.c
+    xbr_cpu.c
 )
 target_include_directories(realmrun_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(realmrun_platform PUBLIC realmrun_core realmrun_ui SDL2::SDL2)

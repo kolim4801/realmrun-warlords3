@@ -39,6 +39,7 @@ void realmrun_options_default(realmrun_options *o)
     o->win_h = 0;
     o->win_maximized = 0;
     o->display_mode = REALMRUN_DISPLAY_CRT;
+    o->side_panels = 1;
 }
 
 static int clamp_i(int v, int lo, int hi)
@@ -71,11 +72,12 @@ void realmrun_options_clamp(realmrun_options *o)
     o->win_h = o->win_h > 0 ? clamp_i(o->win_h, 480, 4320) : 0;
     o->win_maximized = clamp_i(o->win_maximized, 0, 1);
     o->display_mode = clamp_i(o->display_mode, 0, REALMRUN_DISPLAY_COUNT - 1);
+    o->side_panels = clamp_i(o->side_panels, 0, 1);
     /* Keep the preset consistent with the explicit scale / CRT switches (the F10 rows
      * and old config files change those directly). */
     if (o->crt_scanlines) {
-        o->display_mode = REALMRUN_DISPLAY_CRT;
-    } else if (o->display_mode == REALMRUN_DISPLAY_CRT) {
+        if (o->display_mode != REALMRUN_DISPLAY_CURVED) o->display_mode = REALMRUN_DISPLAY_CRT;
+    } else if (o->display_mode == REALMRUN_DISPLAY_CRT || o->display_mode == REALMRUN_DISPLAY_CURVED) {
         o->display_mode = (o->scale_mode == REALMRUN_SCALE_INTEGER) ? REALMRUN_DISPLAY_INTEGER2X
                                                                     : REALMRUN_DISPLAY_SHARP;
     } else if (o->scale_mode == REALMRUN_SCALE_INTEGER && o->display_mode != REALMRUN_DISPLAY_INTEGER2X) {
@@ -194,6 +196,7 @@ realmrun_err realmrun_options_load(realmrun_options *o, const char *path)
         else if (strcmp(key, "win_h") == 0) o->win_h = iv;
         else if (strcmp(key, "win_maximized") == 0) o->win_maximized = iv;
         else if (strcmp(key, "display_mode") == 0) { o->display_mode = iv; saw_display_mode = 1; }
+        else if (strcmp(key, "side_panels") == 0) o->side_panels = iv;
     }
     fclose(f);
     if (!saw_display_mode) {
@@ -261,12 +264,13 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "win_w = %d\n"
         "win_h = %d\n"
         "win_maximized = %d\n"
-        "display_mode = %d\n",
+        "display_mode = %d\n"
+        "side_panels = %d\n",
         c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
-        c.win_w, c.win_h, c.win_maximized, c.display_mode) < 0;
+        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels) < 0;
     if (fclose(f) != 0) bad = 1;
     if (bad || rename(tmp, path) != 0) {
         (void)unlink(tmp);
@@ -301,12 +305,13 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "win_w = %d" RR_OPTIONS_EOL
         "win_h = %d" RR_OPTIONS_EOL
         "win_maximized = %d" RR_OPTIONS_EOL
-        "display_mode = %d" RR_OPTIONS_EOL,
+        "display_mode = %d" RR_OPTIONS_EOL
+        "side_panels = %d" RR_OPTIONS_EOL,
         c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
-        c.win_w, c.win_h, c.win_maximized, c.display_mode);
+        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels);
 #undef RR_OPTIONS_EOL
     if (len < 0 || (size_t)len >= sizeof buf) return REALMRUN_E_IO;
     if (realmrun_write_file_atomic(path, buf, (size_t)len) != 0)
@@ -353,6 +358,7 @@ void realmrun_options_apply_display_mode(realmrun_options *o)
         o->crt_scanlines = 0;
         break;
     case REALMRUN_DISPLAY_SHARP:
+    case REALMRUN_DISPLAY_XBR:
         o->scale_mode = REALMRUN_SCALE_FIT;
         o->crt_scanlines = 0;
         break;
@@ -361,6 +367,7 @@ void realmrun_options_apply_display_mode(realmrun_options *o)
         o->crt_scanlines = 0;
         break;
     case REALMRUN_DISPLAY_CRT:
+    case REALMRUN_DISPLAY_CURVED:
     default:
         o->scale_mode = REALMRUN_SCALE_FIT;
         o->crt_scanlines = 1;
@@ -371,7 +378,19 @@ void realmrun_options_apply_display_mode(realmrun_options *o)
 int realmrun_options_display_nearest(const realmrun_options *o)
 {
     if (!o) return 0;
-    return (o->display_mode == REALMRUN_DISPLAY_SHARP || o->display_mode == REALMRUN_DISPLAY_INTEGER2X);
+    return (o->display_mode == REALMRUN_DISPLAY_SHARP ||
+            o->display_mode == REALMRUN_DISPLAY_INTEGER2X ||
+            realmrun_options_display_xbr(o));
+}
+
+int realmrun_options_display_xbr(const realmrun_options *o)
+{
+    return o && o->display_mode == REALMRUN_DISPLAY_XBR;
+}
+
+int realmrun_options_display_curved(const realmrun_options *o)
+{
+    return o && o->display_mode == REALMRUN_DISPLAY_CURVED;
 }
 
 const char *realmrun_display_mode_name(int mode)
@@ -381,6 +400,8 @@ const char *realmrun_display_mode_name(int mode)
     case REALMRUN_DISPLAY_SHARP: return "Sharp Pixel";
     case REALMRUN_DISPLAY_INTEGER2X: return "Integer 2x";
     case REALMRUN_DISPLAY_CRT: return "CRT Scanlines";
+    case REALMRUN_DISPLAY_CURVED: return "Curved CRT";
+    case REALMRUN_DISPLAY_XBR: return "xBR Smooth";
     default: return "Linear Smooth";
     }
 }
