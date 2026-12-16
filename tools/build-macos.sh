@@ -5,7 +5,7 @@ unset CDPATH
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-VERSION=1.7.0
+VERSION=1.7.1
 out=dist-macos
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -591,6 +591,8 @@ then click Open Anyway in the appropriate settings pane and confirm:
 
 You can also compile directly from the GPL-3.0-or-later realmrun source
 release (realmrun-${VERSION}-src.tar.gz) available on goodoldgames.dev.
+Public source repository (GPL-3.0-or-later)
+https://github.com/kolim4801/realmrun-warlords3
 
 Select your existing Warlords III: Darklords Rising game data folder
 when prompted.
@@ -605,6 +607,9 @@ Display filter (default CRT scanlines, like our JA2 port): Shift+F11 cycles
 Linear Smooth / Sharp Pixel / Integer 2x / CRT Scanlines / Curved CRT /
 xBR Smooth (Ctrl+Shift+F11 backwards). Gamepad: hold Back (Select) and press
 RB / LB. Cmd+Enter or F11 toggles fullscreen.
+
+Shift+F12 (gamepad Back + X) toggles widescreen side panels. Unit info is
+on the left and the protocol log is on the right. Panels auto-hide at 4:3.
 README
 
 tar -czf "$work/$name.tar.gz" -C "$work" "$name"

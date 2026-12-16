@@ -6,7 +6,7 @@ usage() {
     printf '%s\n' 'Usage: tools/build-windows.sh [--version V] [--out DIR]'
 }
 
-ver=1.7.0
+ver=1.7.1
 out=dist-win64
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -199,6 +199,9 @@ Display filter (default: CRT scanlines, like our JA2 port):
   Ctrl+Shift+F11 cycles backwards; F11 or Alt+Enter toggles fullscreen
   Gamepad: hold Back (Select) and press RB / LB
   The choice is also in the in-game Options menu (F10) and saved automatically.
+
+Shift+F12 (gamepad Back + X) toggles widescreen side panels. Unit info is
+on the left and the protocol log is on the right. Panels auto-hide at 4:3.
 EOF
 
 cat > "$work/setup.nsi" <<'NSIS'
