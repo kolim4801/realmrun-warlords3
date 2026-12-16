@@ -6,6 +6,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #define test_socket_close closesocket
 #define TEST_INVALID_SOCKET INVALID_SOCKET
 #else
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #define test_socket_close close
 #define TEST_INVALID_SOCKET (-1)
@@ -25,6 +27,16 @@
 
 #include "../src/core/net_mp.h"
 #include "test_util.h"
+
+static void sleep_10_ms(void)
+{
+#ifdef _WIN32
+    Sleep(10);
+#else
+    const struct timespec delay = {0, 10000000L};
+    nanosleep(&delay, NULL);
+#endif
+}
 
 static int pump_until_event(realmrun_net_mp *primary, realmrun_net_mp *other,
                             uint8_t want_type, realmrun_net_event *out_ev)
@@ -301,8 +313,20 @@ static void test_lan_discovery(void)
         &host, 27733, "LAN host", "The Garden", 2, 6, browser.discovery_port) == REALMRUN_OK);
 
     const uint32_t now_ms = 100;
-    realmrun_net_lan_discovery_tick(&host, now_ms);
-    realmrun_net_lan_discovery_tick(&browser, now_ms);
+    for (int attempt = 0; attempt < 100; attempt++) {
+        realmrun_net_lan_discovery_tick(&host, now_ms);
+        realmrun_net_lan_discovery_tick(&browser, now_ms);
+        int found = 0;
+        for (int i = 0; i < browser.host_count; i++)
+            if (strcmp(browser.hosts[i].host, "127.0.0.1") == 0) found = 1;
+        if (found) break;
+        sleep_10_ms();
+    }
+    for (int i = 0; i < 5; i++) {
+        sleep_10_ms();
+        realmrun_net_lan_discovery_tick(&host, now_ms);
+        realmrun_net_lan_discovery_tick(&browser, now_ms);
+    }
     int found_loopback = 0;
     for (int i = 0; i < browser.host_count; i++) {
         const realmrun_net_lan_host *entry = &browser.hosts[i];
@@ -315,10 +339,16 @@ static void test_lan_discovery(void)
         CHECK(entry->last_seen_ms == now_ms);
     }
     CHECK(found_loopback == 1);
+    realmrun_net_lan_discovery_close(&host);
+    for (int i = 0; i < 5; i++) {
+        sleep_10_ms();
+        realmrun_net_lan_discovery_tick(&browser, now_ms);
+    }
     realmrun_net_lan_discovery_tick(&browser, now_ms + 6000);
     CHECK(browser.host_count == 0);
+    realmrun_net_lan_discovery_tick(&browser, now_ms + 12000);
+    CHECK(browser.host_count == 0);
 
-    realmrun_net_lan_discovery_close(&host);
     realmrun_net_lan_discovery_close(&browser);
 }
 
