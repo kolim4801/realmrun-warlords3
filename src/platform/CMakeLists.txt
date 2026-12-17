@@ -12,6 +12,7 @@ add_library(realmrun_platform STATIC
 target_include_directories(realmrun_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(realmrun_platform PUBLIC realmrun_core realmrun_ui SDL2::SDL2)
 target_compile_options(realmrun_platform PRIVATE -Wall -Wextra)
+realmrun_apply_tune(realmrun_platform)
 # Instrument this lib's objects under ASan/UBSan; the `realmrun` exe that links
 # it carries the sanitize link flags + its own check (see top CMakeLists.txt).
 if(REALMRUN_SANITIZE)
@@ -28,6 +29,7 @@ if(REALMRUN_HAVE_SDL2_TTF)
     target_link_libraries(realmrun_font_sdl PUBLIC realmrun_ui PkgConfig::SDL2_TTF SDL2::SDL2)
     target_include_directories(realmrun_font_sdl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(realmrun_font_sdl PRIVATE -Wall -Wextra -Werror)
+    realmrun_apply_tune(realmrun_font_sdl)
     if(REALMRUN_SANITIZE)
         target_compile_options(realmrun_font_sdl PRIVATE
             -fsanitize=address,undefined -fno-omit-frame-pointer -g)

@@ -18,8 +18,9 @@
 # WARLORDS3_SETUP_VERSION=<ver>. NO game data is ever packed: the archive is audited against the allowlist
 # + LEGAL §5 markers and fails otherwise.
 #
-# The engine is built here (MinSizeRel, reproducible flags) for the HOST arch, unless --engine BIN is
-# given. aarch64: run this script natively on arm64 (board-class Debian, an arm64 chroot under
+# The engine is built here (Release (-O3), reproducible flags) for the HOST arch; the stripped binary stays
+# well under the D-019 budget. An existing binary may be supplied with --engine BIN instead.
+# aarch64: run this script natively on arm64 (board-class Debian, an arm64 chroot under
 # qemu-user, or the Mac's Lima VM) - the cross toolchain build has no libvorbisfile (music) by design.
 #
 # Usage: tools/make-release.sh --version VER [--setup-gui BIN] [--campaign-art DIR]
@@ -70,7 +71,10 @@ if [ -z "$engine" ]; then
     [ "$arch" = "$host" ] || { echo "make-release: building $arch needs an $arch host (or pass --engine)" >&2; exit 1; }
     bdir="$out/build-$arch"
     repro="-ffile-prefix-map=$root=. -ffile-prefix-map=$bdir=."
-    cmake -S "$root" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_C_FLAGS="$repro" >/dev/null
+    mtune_opt=OFF
+    [ "$arch" != aarch64 ] || mtune_opt=ON
+    cmake -S "$root" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_FLAGS="$repro" -DREALMRUN_TUNE_A35=OFF -DREALMRUN_MTUNE_A35="$mtune_opt" >/dev/null
     cmake --build "$bdir" --target realmrun
     engine="$bdir/realmrun"
 fi

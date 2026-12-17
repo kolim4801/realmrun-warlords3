@@ -28,6 +28,33 @@ static unsigned edge(const float *p, ptrdiff_t r, ptrdiff_t s)
     return rule;
 }
 
+static inline uint32_t xbr_pack_opaque(const uint8_t *rgb)
+{
+    const uint8_t rgba[4] = {rgb[0], rgb[1], rgb[2], 255u};
+    uint32_t px;
+    memcpy(&px, rgba, sizeof px);
+    return px;
+}
+
+static inline void xbr_store_rgba(uint8_t *dst, uint32_t px)
+{
+    memcpy(dst, &px, sizeof px);
+}
+
+static inline uint32_t xbr_subpixel(const unsigned mask[4], const unsigned rule[4],
+                                    const float delta[5], const uint32_t color[5])
+{
+    unsigned active = 0;
+    for (int k = 0; k < 4; ++k)
+        if (rule[k] & mask[k]) active |= 1u << k;
+    if (!active) return color[0];
+
+    /* Compare the first and last active corners in shader order. */
+    int first = active & 1 ? 1 : active & 2 ? 2 : active & 4 ? 3 : 4;
+    int last = active & 8 ? 4 : active & 4 ? 3 : active & 2 ? 2 : 1;
+    return color[delta[first] <= delta[last] ? last : first];
+}
+
 static void line_masks(unsigned masks[9][4], int factor)
 {
     /* Shader lanes SE, NE, NW, SW. Include the corner centre on the
@@ -59,8 +86,10 @@ int realmrun_xbr_scale_rect(const uint8_t *src, int w, int h, uint8_t *dst,
     if (x0 >= x1 || y0 >= y1) return 1;
 
     ptrdiff_t pitch = (ptrdiff_t)(x1-x0) + 4, rows = (ptrdiff_t)(y1-y0) + 4;
+    float luma_stack[4096];
     if ((size_t)pitch > SIZE_MAX / sizeof(float) / (size_t)rows) return 0;
-    float *luma = malloc((size_t)pitch * rows * sizeof *luma);
+    size_t count = (size_t)pitch * (size_t)rows;
+    float *luma = count <= 4096 ? luma_stack : malloc(count * sizeof *luma);
     if (!luma) return 0;
     for (ptrdiff_t j = 0; j < rows; ++j) {
         size_t row = (size_t)clamp(y0+j-2, h)*w;
@@ -74,43 +103,57 @@ int realmrun_xbr_scale_rect(const uint8_t *src, int w, int h, uint8_t *dst,
     line_masks(masks, factor);
     const ptrdiff_t offsets[] = {1, -pitch, -1, pitch};
     const ptrdiff_t pixels[] = {1, -w, -1, w};
-    size_t stride = (size_t)w*factor;
+    size_t stride = 4*(size_t)w*factor;
     for (int y = y0; y < y1; ++y) {
         for (int x = x0; x < x1; ++x) {
             const float *p = luma + (y-y0+2L)*pitch + (x-x0+2L);
-            const uint8_t *color[5] = {src + 4*((size_t)y*w+x)};
+            float e = *p;
+            const uint8_t *rgb = src + 4*((size_t)y*w+x);
+            uint8_t *out = dst + (size_t)y*factor*stride + 4*(size_t)x*factor;
+            if (e == p[1] && e == p[-1] && e == p[pitch] && e == p[-pitch]) {
+                uint32_t px = xbr_pack_opaque(rgb);
+                for (int row = 0; row < factor; ++row) {
+                    uint8_t *out_row = out + (size_t)row*stride;
+                    xbr_store_rgba(out_row, px);
+                    xbr_store_rgba(out_row + 4, px);
+                    if (factor == 3) xbr_store_rgba(out_row + 8, px);
+                }
+                continue;
+            }
+
+            uint32_t color[5] = {xbr_pack_opaque(rgb)};
             float delta[5] = {0};
             unsigned rule[4];
             for (int k = 0; k < 4; ++k) {
-                int next = (k+3)%4;
+                int next = (k+3)&3;
                 ptrdiff_t r = offsets[k], s = offsets[next];
                 rule[k] = edge(p, r, s);
                 if (!rule[k]) continue;
-                int pick = fabsf(*p-p[r]) <= fabsf(*p-p[s]) ? k : next;
-                delta[k+1] = fabsf(*p-p[offsets[pick]]);
+                float dr = fabsf(e - p[r]), ds = fabsf(e - p[s]);
+                int pick = dr <= ds ? k : next;
+                delta[k+1] = dr <= ds ? dr : ds;
                 /* CORNER_A rejects outward samples at clamped edges. */
-                color[k+1] = color[0] + 4*pixels[pick];
+                color[k+1] = xbr_pack_opaque(rgb + 4*pixels[pick]);
             }
-            uint8_t *out = dst + 4*((size_t)y*stride+x)*factor;
-            for (int n = 0; n < factor*factor; ++n) {
-                unsigned active = 0;
-                for (int k = 0; k < 4; ++k)
-                    if (rule[k] & masks[n][k]) active |= 1u << k;
-                int pick = 0;
-                if (active) {
-                    /* Use the shader's two corner priorities, falling back
-                     * to the sole active corner when only one applies. */
-                    int first = active & 1 ? 1 : active & 2 ? 2 : active & 4 ? 3 : 4;
-                    int last = active & 8 ? 4 : active & 4 ? 3 : active & 2 ? 2 : 1;
-                    pick = delta[first] <= delta[last] ? last : first;
-                }
-                uint8_t *pixel = out + 4*((n/factor)*stride + n%factor);
-                memcpy(pixel, color[pick], 3);
-                pixel[3] = 255;
+            xbr_store_rgba(out,     xbr_subpixel(masks[0], rule, delta, color));
+            xbr_store_rgba(out + 4, xbr_subpixel(masks[1], rule, delta, color));
+            uint8_t *row1 = out + stride;
+            if (factor == 2) {
+                xbr_store_rgba(row1,     xbr_subpixel(masks[2], rule, delta, color));
+                xbr_store_rgba(row1 + 4, xbr_subpixel(masks[3], rule, delta, color));
+            } else {
+                uint8_t *row2 = row1 + stride;
+                xbr_store_rgba(out + 8,  xbr_subpixel(masks[2], rule, delta, color));
+                xbr_store_rgba(row1,     xbr_subpixel(masks[3], rule, delta, color));
+                xbr_store_rgba(row1 + 4, xbr_subpixel(masks[4], rule, delta, color));
+                xbr_store_rgba(row1 + 8, xbr_subpixel(masks[5], rule, delta, color));
+                xbr_store_rgba(row2,     xbr_subpixel(masks[6], rule, delta, color));
+                xbr_store_rgba(row2 + 4, xbr_subpixel(masks[7], rule, delta, color));
+                xbr_store_rgba(row2 + 8, xbr_subpixel(masks[8], rule, delta, color));
             }
         }
     }
-    free(luma);
+    if (luma != luma_stack) free(luma);
     return 1;
 }
 

@@ -50,13 +50,33 @@ endif()
 # only turn on when building specifically for an A35-class SoC. Applied to all
 # realmrun targets via realmrun_apply_tune() below.
 option(REALMRUN_TUNE_A35 "Tune for ARM Cortex-A35 (-mcpu=cortex-a35)" OFF)
+option(REALMRUN_MTUNE_A35 "Schedule portable ARM64 builds for Cortex-A35 (-mtune=cortex-a35)" OFF)
 
-# Applies -mcpu=cortex-a35 to `target` when REALMRUN_TUNE_A35 is on and the
-# compiler accepts it. No-op on non-ARM hosts / compilers that reject the flag.
+include(CheckCCompilerFlag)
+set(_rr_tune_flag "")
+if(REALMRUN_TUNE_A35 AND REALMRUN_MTUNE_A35)
+    message(FATAL_ERROR "REALMRUN_TUNE_A35 and REALMRUN_MTUNE_A35 are mutually exclusive; set at most one to ON")
+endif()
+if(REALMRUN_TUNE_A35)
+    check_c_compiler_flag("-mcpu=cortex-a35" REALMRUN_HAVE_MCPU_A35)
+    if(NOT REALMRUN_HAVE_MCPU_A35)
+        message(FATAL_ERROR "REALMRUN_TUNE_A35=ON requested, but C compiler ${CMAKE_C_COMPILER} rejected -mcpu=cortex-a35")
+    endif()
+    set(_rr_tune_flag "-mcpu=cortex-a35")
+elseif(REALMRUN_MTUNE_A35)
+    check_c_compiler_flag("-mtune=cortex-a35" REALMRUN_HAVE_MTUNE_A35)
+    if(NOT REALMRUN_HAVE_MTUNE_A35)
+        message(FATAL_ERROR "REALMRUN_MTUNE_A35=ON requested, but C compiler ${CMAKE_C_COMPILER} rejected -mtune=cortex-a35")
+    endif()
+    set(_rr_tune_flag "-mtune=cortex-a35")
+endif()
+
+# Applies -mcpu=cortex-a35 (REALMRUN_TUNE_A35) or -mtune=cortex-a35 (REALMRUN_MTUNE_A35)
+# to `target` when explicitly requested and accepted by the configured C compiler.
 function(realmrun_apply_tune target)
-    if(REALMRUN_TUNE_A35)
+    if(_rr_tune_flag)
         target_compile_options(${target} PRIVATE
-            $<$<COMPILE_LANGUAGE:C>:-mcpu=cortex-a35>)
+            $<$<COMPILE_LANGUAGE:C>:${_rr_tune_flag}>)
     endif()
 endfunction()
 
@@ -161,6 +181,7 @@ if(REALMRUN_BUILD_SDL_APPS)
     target_include_directories(realmrun_platform_sdl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(realmrun_platform_sdl PRIVATE -Wall -Wextra -Werror)
     realmrun_apply_sanitize(realmrun_platform_sdl)
+    realmrun_apply_tune(realmrun_platform_sdl)
 
     add_subdirectory(src/platform)
     add_executable(realmrun src/main.c)

@@ -205,7 +205,7 @@ static void fb_fill(const fb_target *t, long x, long y, long w, long h, uint8_t 
     if (yb > t->y1) yb = t->y1;
     for (long yy = ya; yy < yb; yy++) {
         uint8_t *row = t->fb + (size_t)yy * t->fb_w;
-        for (long xx = xa; xx < xb; xx++) row[xx] = color;
+        if (xa < xb) memset(row + xa, color, (size_t)(xb - xa));
     }
 }
 
@@ -290,24 +290,46 @@ static void fb_blit_sprite(const fb_target *t, long dst_x, long dst_y,
             int sy = src_y + (int)(yy - dst_y);
             const uint8_t *srow = pcx->pixels + (size_t)sy * (size_t)w + src_x;
             uint8_t *drow = t->fb + (size_t)yy * (size_t)t->fb_w;
-            for (long xx = xa; xx < xb; xx++) {
-                uint8_t p = srow[xx - dst_x];
-                if (key && key[p])
-                    continue;
-                drow[xx] = lut ? lut[p] : p;
+            if (!key && !lut) {
+                memcpy(drow + xa, srow + (xa - dst_x), (size_t)(xb - xa));
+            } else if (!key) {
+                for (long xx = xa; xx < xb; xx++)
+                    drow[xx] = lut[srow[xx - dst_x]];
+            } else if (lut) {
+                for (long xx = xa; xx < xb; xx++) {
+                    uint8_t p = srow[xx - dst_x];
+                    if (!key[p]) drow[xx] = lut[p];
+                }
+            } else {
+                for (long xx = xa; xx < xb; xx++) {
+                    uint8_t p = srow[xx - dst_x];
+                    if (!key[p]) drow[xx] = p;
+                }
             }
         }
     } else {
+        int sx_stack[1024];
+        int use_tab = xb - xa <= 1024;
+        if (use_tab) {
+            for (long xx = xa; xx < xb; xx++)
+                sx_stack[xx - xa] = (int)((xx - dst_x) * src_w / dst_w);
+        }
         for (long yy = ya; yy < yb; yy++) {
             int sy = src_y + (int)((yy - dst_y) * src_h / dst_h);
             const uint8_t *srow = pcx->pixels + (size_t)sy * (size_t)w + src_x;
             uint8_t *drow = t->fb + (size_t)yy * (size_t)t->fb_w;
-            for (long xx = xa; xx < xb; xx++) {
-                int sx = (int)((xx - dst_x) * src_w / dst_w);
-                uint8_t p = srow[sx];
-                if (key && key[p])
-                    continue;
-                drow[xx] = lut ? lut[p] : p;
+            if (!key) {
+                for (long xx = xa; xx < xb; xx++) {
+                    int sx = use_tab ? sx_stack[xx - xa] : (int)((xx - dst_x) * src_w / dst_w);
+                    uint8_t p = srow[sx];
+                    drow[xx] = lut ? lut[p] : p;
+                }
+            } else {
+                for (long xx = xa; xx < xb; xx++) {
+                    int sx = use_tab ? sx_stack[xx - xa] : (int)((xx - dst_x) * src_w / dst_w);
+                    uint8_t p = srow[sx];
+                    if (!key[p]) drow[xx] = lut ? lut[p] : p;
+                }
             }
         }
     }
@@ -334,6 +356,10 @@ static void render_city_sprite(const fb_target *t, const realmrun_map_sprites *s
     if (level > 3u) level = 3u;
     /* Scale factor relative to 48px native tile size */
     #define S_PX(v) (((long)(v) * tpx) / 48)
+
+    if (cx_px + S_PX(126) + 2 <= t->x0 || cx_px - S_PX(30) - 2 >= t->x1 ||
+        cy_px + S_PX(120) + 2 <= t->y0 || cy_px - S_PX(28) - 2 >= t->y1)
+        return;
 
     /* 1. Courtyard floor (96x96 = 2x2 tiles) at (cx_px, cy_px) */
     {
@@ -437,90 +463,123 @@ void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
     if (tx1 >= map->width) tx1 = (long)map->width - 1;
     if (ty1 >= map->height) ty1 = (long)map->height - 1;
 
-    for (long ty = ty0; ty <= ty1; ty++) {
-        for (long tx = tx0; tx <= tx1; tx++) {
-            const uint8_t *cell = realmrun_map_cell(map, (unsigned)tx, (unsigned)ty);
-            if (!cell) continue;
-            long sx = dst_x + (tx * tpx - v->scroll_x);
-            long sy = dst_y + (ty * tpx - v->scroll_y);
+    for (long strip_tx0 = tx0; strip_tx0 <= tx1; strip_tx0 += 256) {
+        long strip_tx1 = strip_tx0 + 255;
+        if (strip_tx1 > tx1) strip_tx1 = tx1;
+        uint8_t prev_col_valid[256] = {0};
+        unsigned prev_col_key[256], prev_col_run[256];
+        for (long ty = ty0; ty <= ty1; ty++) {
+            int prev_row_valid = 0;
+            unsigned prev_key10 = 0, prev_run_x = 0;
+            for (long tx = strip_tx0; tx <= strip_tx1; tx++) {
+                size_t col = (size_t)(tx - strip_tx0);
+                const uint8_t *cell = realmrun_map_cell(map, (unsigned)tx, (unsigned)ty);
+                if (!cell) {
+                    prev_row_valid = 0;
+                    prev_col_valid[col] = 0;
+                    continue;
+                }
+                long sx = dst_x + (tx * tpx - v->scroll_x);
+                long sy = dst_y + (ty * tpx - v->scroll_y);
 
-            int drew_sprite = 0;
-            if (sp) {
-                uint16_t w0 = rd_u16le(cell);
-                unsigned slot = w0 & 0x1Fu;
-                unsigned sub  = (w0 >> 5) & 0x1Fu;
-                if (slot < REALMRUN_TERRCOL_RECORDS && sp->have_terrain[slot]) {
-                    const realmrun_pcx *sheet = &sp->terrain[slot];
-                    if (sheet->width >= 864 && sheet->height >= 432) {
-                        unsigned key10 = w0 & 0x03FFu;
-                        unsigned run_x = 0, run_y = 0;
-                        for (unsigned k = 1; k <= (unsigned)tx; k++) {
-                            const uint8_t *lc = realmrun_map_cell(map, (unsigned)tx - k, (unsigned)ty);
-                            if (!lc || (rd_u16le(lc) & 0x03FFu) != key10) break;
-                            run_x++;
+                int drew_sprite = 0;
+                int cached_terrain = 0;
+                if (sp) {
+                    uint16_t w0 = rd_u16le(cell);
+                    unsigned slot = w0 & 0x1Fu;
+                    unsigned sub  = (w0 >> 5) & 0x1Fu;
+                    if (slot < REALMRUN_TERRCOL_RECORDS && sp->have_terrain[slot]) {
+                        const realmrun_pcx *sheet = &sp->terrain[slot];
+                        if (sheet->width >= 864 && sheet->height >= 432) {
+                            unsigned key10 = w0 & 0x03FFu;
+                            unsigned run_x = 0, run_y = 0;
+                            if (prev_row_valid) {
+                                if (key10 == prev_key10) run_x = prev_run_x + 1;
+                            } else {
+                                for (unsigned k = 1; k <= (unsigned)tx; k++) {
+                                    const uint8_t *lc = realmrun_map_cell(map, (unsigned)tx - k, (unsigned)ty);
+                                    if (!lc || (rd_u16le(lc) & 0x03FFu) != key10) break;
+                                    run_x++;
+                                }
+                            }
+                            if (prev_col_valid[col]) {
+                                if (key10 == prev_col_key[col]) run_y = prev_col_run[col] + 1;
+                            } else {
+                                for (unsigned k = 1; k <= (unsigned)ty; k++) {
+                                    const uint8_t *uc = realmrun_map_cell(map, (unsigned)tx, (unsigned)ty - k);
+                                    if (!uc || (rd_u16le(uc) & 0x03FFu) != key10) break;
+                                    run_y++;
+                                }
+                            }
+                            prev_row_valid = 1;
+                            prev_key10 = key10;
+                            prev_run_x = run_x;
+                            prev_col_valid[col] = 1;
+                            prev_col_key[col] = key10;
+                            prev_col_run[col] = run_y;
+                            cached_terrain = 1;
+                            unsigned blk = sub % 18u;
+                            int src_x = (int)(((blk % 6u) * 3u + (run_x % 3u)) * 48u);
+                            int src_y = (int)(((blk / 6u) * 3u + (run_y % 3u)) * 48u);
+                            fb_blit_sprite(&t, sx, sy, tpx, tpx, sheet,
+                                           src_x, src_y, 48, 48,
+                                           sp->terrain_lut[slot], NULL);
+                            drew_sprite = 1;
+                        } else if (sheet->width >= 384 && sheet->height >= 192) {
+                            int src_x = (int)((sub % 8u) * 48u);
+                            int src_y = (int)((sub / 8u) * 48u);
+                            if (sheet->height >= 768)
+                                src_y += (int)((v->anim_tick & 3u) * 192u);
+                            fb_blit_sprite(&t, sx, sy, tpx, tpx, sheet,
+                                           src_x, src_y, 48, 48,
+                                           sp->terrain_lut[slot], NULL);
+                            drew_sprite = 1;
                         }
-                        for (unsigned k = 1; k <= (unsigned)ty; k++) {
-                            const uint8_t *uc = realmrun_map_cell(map, (unsigned)tx, (unsigned)ty - k);
-                            if (!uc || (rd_u16le(uc) & 0x03FFu) != key10) break;
-                            run_y++;
-                        }
-                        unsigned blk = sub % 18u;
-                        int src_x = (int)(((blk % 6u) * 3u + (run_x % 3u)) * 48u);
-                        int src_y = (int)(((blk / 6u) * 3u + (run_y % 3u)) * 48u);
-                        fb_blit_sprite(&t, sx, sy, tpx, tpx, sheet,
-                                       src_x, src_y, 48, 48,
-                                       sp->terrain_lut[slot], NULL);
-                        drew_sprite = 1;
-                    } else if (sheet->width >= 384 && sheet->height >= 192) {
-                        int src_x = (int)((sub % 8u) * 48u);
-                        int src_y = (int)((sub / 8u) * 48u);
-                        if (sheet->height >= 768)
-                            src_y += (int)((v->anim_tick & 3u) * 192u);
-                        fb_blit_sprite(&t, sx, sy, tpx, tpx, sheet,
-                                       src_x, src_y, 48, 48,
-                                       sp->terrain_lut[slot], NULL);
-                        drew_sprite = 1;
                     }
                 }
-            }
-            if (!drew_sprite) {
-                uint8_t color = realmrun_map_tile_color(scene, v, (unsigned)tx, (unsigned)ty);
-                fb_fill(&t, sx, sy, tpx, tpx, color);
-            }
+                if (!cached_terrain) {
+                    prev_row_valid = 0;
+                    prev_col_valid[col] = 0;
+                }
+                if (!drew_sprite) {
+                    uint8_t color = realmrun_map_tile_color(scene, v, (unsigned)tx, (unsigned)ty);
+                    fb_fill(&t, sx, sy, tpx, tpx, color);
+                }
 
-            /* Woods overlay (bit 6 of cell +3, sub-tile in bits 3..7 of cell +6) */
-            unsigned sc_raw  = cell[REALMRUN_CELL_STRUCTURE];
-            unsigned sc_code = sc_raw & 0x3Fu;
-            if (sp && sp->have_woods && (sc_raw & 0x40u) != 0) {
-                unsigned wsub = (cell[6] >> 3) & 0x1Fu;
-                int wx = (int)((wsub % 8u) * 48u);
-                int wy = (int)((wsub / 8u) * 48u);
-                fb_blit_sprite(&t, sx, sy, tpx, tpx, &sp->woods,
-                               wx, wy, 48, 48, sp->woods_lut, sp->woods_key);
-            }
+                /* Woods overlay (bit 6 of cell +3, sub-tile in bits 3..7 of cell +6) */
+                unsigned sc_raw  = cell[REALMRUN_CELL_STRUCTURE];
+                unsigned sc_code = sc_raw & 0x3Fu;
+                if (sp && sp->have_woods && (sc_raw & 0x40u) != 0) {
+                    unsigned wsub = (cell[6] >> 3) & 0x1Fu;
+                    int wx = (int)((wsub % 8u) * 48u);
+                    int wy = (int)((wsub / 8u) * 48u);
+                    fb_blit_sprite(&t, sx, sy, tpx, tpx, &sp->woods,
+                                   wx, wy, 48, 48, sp->woods_lut, sp->woods_key);
+                }
 
-            /* Road / pathway overlay: in sprite mode ONLY cells with sc_code == 1u
-             * are roads (cell[8..9] holds structure indices for cities/ruins/sites).
-             * Bit 0 of w8 selects road_p (curved/diagonal pathways) vs road (orthogonal/bridges). */
-            if (sp && sc_code == 1u && (sp->have_road || sp->have_road_p)) {
-                uint16_t w8 = rd_u16le(cell + 8);
-                unsigned rsub = (w8 >> 5) & 0x1Fu;
-                int use_p = ((w8 & 1u) != 0 && sp->have_road_p) || !sp->have_road;
-                const realmrun_pcx *rsheet = use_p ? &sp->road_p : &sp->road;
-                const uint8_t *rlut = use_p ? sp->road_p_lut : sp->road_lut;
-                const uint8_t *rkey = use_p ? sp->road_p_key : sp->road_key;
-                int rx = (int)((rsub % 8u) * 48u);
-                int ry = (int)((rsub / 8u) * 48u);
-                fb_blit_sprite(&t, sx, sy, tpx, tpx, rsheet,
-                               rx, ry, 48, 48, rlut, rkey);
-            } else if (!sp && (sc_code == 1u || cell[REALMRUN_CELL_ROAD] != 0)) {
-                draw_road(&t, sx, sy, tpx, v->road_color);
-            }
+                /* Road / pathway overlay: in sprite mode ONLY cells with sc_code == 1u
+                 * are roads (cell[8..9] holds structure indices for cities/ruins/sites).
+                 * Bit 0 of w8 selects road_p (curved/diagonal pathways) vs road (orthogonal/bridges). */
+                if (sp && sc_code == 1u && (sp->have_road || sp->have_road_p)) {
+                    uint16_t w8 = rd_u16le(cell + 8);
+                    unsigned rsub = (w8 >> 5) & 0x1Fu;
+                    int use_p = ((w8 & 1u) != 0 && sp->have_road_p) || !sp->have_road;
+                    const realmrun_pcx *rsheet = use_p ? &sp->road_p : &sp->road;
+                    const uint8_t *rlut = use_p ? sp->road_p_lut : sp->road_lut;
+                    const uint8_t *rkey = use_p ? sp->road_p_key : sp->road_key;
+                    int rx = (int)((rsub % 8u) * 48u);
+                    int ry = (int)((rsub / 8u) * 48u);
+                    fb_blit_sprite(&t, sx, sy, tpx, tpx, rsheet,
+                                   rx, ry, 48, 48, rlut, rkey);
+                } else if (!sp && (sc_code == 1u || cell[REALMRUN_CELL_ROAD] != 0)) {
+                    draw_road(&t, sx, sy, tpx, v->road_color);
+                }
 
-            if (!sp) {
-                unsigned sc = cell[REALMRUN_CELL_STRUCTURE];
-                if (structure_has_marker(sc))
-                    draw_structure_marker(&t, sx, sy, tpx, structure_color(v, sc));
+                if (!sp) {
+                    unsigned sc = cell[REALMRUN_CELL_STRUCTURE];
+                    if (structure_has_marker(sc))
+                        draw_structure_marker(&t, sx, sy, tpx, structure_color(v, sc));
+                }
             }
         }
     }

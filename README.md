@@ -1,33 +1,36 @@
 # realmrun — native engine for Warlords III: Darklords Rising
 
-**realmrun v1.7.1** is an unofficial, clean-room native engine (portable **C11 + SDL2**, `GPL-3.0-or-later`) that
+**realmrun v1.7.2** is an unofficial, clean-room native engine (portable **C11 + SDL2**, `GPL-3.0-or-later`) that
 plays your own copy of *Warlords III: Darklords Rising* (1998) natively on **Windows x64, macOS Apple Silicon,
 Linux x86_64 and Linux ARM64** — including handhelds and SBCs (MSI Claw, Steam Deck, Khadas VIM1S, Raspberry Pi).
 No Wine, no Proton. It ships **zero** original game data: you bring your own GOG copy.
 
+This release extends **Curved CRT** across the full widescreen display and improves rendering performance
+across platforms, with dedicated ARM64 tuning for the Khadas VIM1S.
+
 Project page: https://goodoldgames.dev/en/page/warlords-iii · Landing page: https://realmrun.goodoldgames.dev/
-Latest release notes: https://goodoldgames.dev/en/post/devlog-warlords-iii-v171-marbled-borders-and-open-source
+Latest release notes: https://goodoldgames.dev/en/post/devlog-warlords-iii-v172-curved-crt-borders-and-vim1s-speed
 
 > Not affiliated with, endorsed by or sponsored by the original developer, publisher, any rights holder or any
 > store. All trademarks belong to their owners. See [`LEGAL.md`](LEGAL.md).
 
-## Downloads (v1.7.1)
+## Downloads (v1.7.2)
 
 All files are also attached to the GitHub release and mirrored on goodoldgames.dev. SHA-256 sums are in
-[`MANIFEST.txt`](https://goodoldgames.dev/media/realmrun-1.7.1-MANIFEST.txt) and on the release page.
-GitHub release: https://github.com/kolim4801/realmrun-warlords3/releases/tag/v1.7.1.
+[`MANIFEST.txt`](https://goodoldgames.dev/media/realmrun-1.7.2-MANIFEST.txt) and on the release page.
+GitHub release: https://github.com/kolim4801/realmrun-warlords3/releases/tag/v1.7.2.
 
 | Platform | Package | Link |
 | :-- | :-- | :-- |
-| Windows x64 | Per-user installer (no admin, bundled `innoextract.exe`) | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-win64-setup.exe |
-| Windows x64 | Portable ZIP | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-win64.zip |
-| macOS (Apple Silicon) | `.dmg` (ad-hoc signed, **not** Apple-notarized) | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-macos-arm64.dmg |
-| macOS (Apple Silicon) | portable `.tar.gz` | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-macos-arm64.tar.gz |
-| Linux x86_64 | Graphical setup wizard `.run` (recommended) | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-linux-x86_64.run |
-| Linux ARM64 | Graphical setup wizard `.run` (VIM1S, Raspberry Pi, ARM64 handhelds) | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-linux-aarch64.run |
-| Linux | Lightweight online wizard | https://goodoldgames.dev/media/warlords3-setup-wizard-1.7.1-linux-x86_64 · https://goodoldgames.dev/media/warlords3-setup-wizard-1.7.1-linux-aarch64 |
-| Linux | portable `.tar.gz` (advanced) | https://goodoldgames.dev/media/warlords3-native-port-1.7.1-linux-x86_64.tar.gz · https://goodoldgames.dev/media/warlords3-native-port-1.7.1-linux-aarch64.tar.gz |
-| Any | Source archive | https://goodoldgames.dev/media/realmrun-1.7.1-src.tar.gz |
+| Windows x64 | Per-user installer (no admin, bundled `innoextract.exe`) | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-win64-setup.exe |
+| Windows x64 | Portable ZIP | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-win64.zip |
+| macOS (Apple Silicon) | `.dmg` (ad-hoc signed, **not** Apple-notarized) | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-macos-arm64.dmg |
+| macOS (Apple Silicon) | portable `.tar.gz` | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-macos-arm64.tar.gz |
+| Linux x86_64 | Graphical setup wizard `.run` (recommended) | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-linux-x86_64.run |
+| Linux ARM64 | Graphical setup wizard `.run` (VIM1S, Raspberry Pi, ARM64 handhelds) | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-linux-aarch64.run |
+| Linux | Lightweight online wizard | https://goodoldgames.dev/media/warlords3-setup-wizard-1.7.2-linux-x86_64 · https://goodoldgames.dev/media/warlords3-setup-wizard-1.7.2-linux-aarch64 |
+| Linux | portable `.tar.gz` (advanced) | https://goodoldgames.dev/media/warlords3-native-port-1.7.2-linux-x86_64.tar.gz · https://goodoldgames.dev/media/warlords3-native-port-1.7.2-linux-aarch64.tar.gz |
+| Any | Source archive | https://goodoldgames.dev/media/realmrun-1.7.2-src.tar.gz |
 
 macOS: because the build is not notarized, Gatekeeper asks you to approve it once (System Settings → Privacy &
 Security → *Open Anyway*), or compile from source.
@@ -37,11 +40,11 @@ Security → *Open Anyway*), or compile from source.
 1. Buy/download **Warlords III: Darklords Rising** from GOG (`setup_warlords_iii_darklords_rising_*.exe`) and put the
    installer in your *Downloads* folder (or have your installed game folder ready).
 2. Run the installer for your platform:
-   - **Windows**: run `warlords3-native-port-1.7.1-win64-setup.exe`, start *Warlords III (realmrun)* and pick your
+   - **Windows**: run `warlords3-native-port-1.7.2-win64-setup.exe`, start *Warlords III (realmrun)* and pick your
      game folder or your GOG installer — the bundled `innoextract.exe` unpacks it for you, no internet needed.
    - **macOS**: drag the app to *Applications*, open it, pick your game folder or GOG installer (bundled
      `innoextract`). Hold **Option** while starting, or use *Options → Change Data Folder on Restart*, to choose again.
-   - **Linux**: `chmod +x warlords3-native-port-1.7.1-linux-x86_64.run && ./warlords3-native-port-1.7.1-linux-x86_64.run` (or `warlords3-native-port-1.7.1-linux-aarch64.run` on ARM64).
+   - **Linux**: `chmod +x warlords3-native-port-1.7.2-linux-x86_64.run && ./warlords3-native-port-1.7.2-linux-x86_64.run` (or `warlords3-native-port-1.7.2-linux-aarch64.run` on ARM64).
      The wizard works with mouse, keyboard, **controller** and **touch**, scales to small handheld screens, finds your
      GOG installer or folder, and unpacks it with the bundled `innoextract` — fully offline. The online wizard verifies
      its download with SHA-256 first and works with BusyBox tools (Buildroot handhelds).
@@ -57,10 +60,20 @@ Security → *Open Anyway*), or compile from source.
   `Shift+F11` cycles forward, `Ctrl+Shift+F11` backward, `F11` / `Alt+Enter` toggles fullscreen; on a gamepad hold
   **Back/Select** and press **RB / LB**. The choice is also in the two-page `F10` options ("Display Filter") and in
   the installer (`--display linear|sharp|integer|crt|curved|xbr`).
-- **Widescreen side panels**: `v1.7.1` adds marbled midnight-blue and burnished-gold borders in the launcher/main menu
+- **Widescreen side panels**: Marbled midnight-blue and burnished-gold borders in the launcher/main menu
   (`WARLORDS III` / `CONTROLS` left, `DISPLAY` right) and gameplay (**Unit Information** with smart card compaction
   on the left, **Protocol** with explicit turn headers on the right). Panel textures are GPU-cached and auto-hide in
   `4:3`. `Shift+F12` (gamepad **Back + X**) toggles them; the installer has `--panels on|off`.
+- **Full-width Curved CRT** applies barrel curvature (`k = 0.06`), vignette and curved scanlines seamlessly
+  across the central game viewport and both marbled-blue and gold side panels / menu borders when panels are visible
+  on unrotated displays. In unrotated `4:3` output or with panels hidden, it curves the standalone game viewport;
+  rotated output hides side panels and falls back to flat CRT. It works
+  on OpenGL ES 2, Metal and Direct3D, and in software with a 65×65 bilinear LUT and dirty-rect updates.
+  Mouse unprojection follows the same curvature.
+- **ARM64 and cross-platform performance** improves with `Release (-O3)` builds (`tools/make-release.sh` passes `-DREALMRUN_MTUNE_A35=ON` for portable ARM64 `-mtune=cortex-a35` scheduling; use `-DREALMRUN_TUNE_A35=ON` for `-mcpu=cortex-a35` on Cortex-A35/Mali-G31 boards such as the Khadas VIM1S).
+  Rendering uses cached curved slice vertex/index geometry (`SDL_RenderGeometry`), palette-LUT RGBA expansion and stack-buffered incremental
+  dirty-rect xBR upscaling with flat-pixel bypass. `map_render.c` uses viewport culling and neighbor terrain
+  run-length caching across interior tiles.
 - **Touch**: tap a tile to preview the route, tap again to march, one finger drags the map, long-press (450 ms)
   inspects a tile.
 - **Gamepad**: D-pad/face buttons navigate menus with a gold focus frame; sticks drive the live cursor.

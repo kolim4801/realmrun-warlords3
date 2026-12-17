@@ -84,17 +84,47 @@ static void fb_placeholder(game_fb *fb)
             fb->pixels[(size_t)y * (size_t)fb->w + (size_t)x] = (uint8_t)(((x / 16) ^ (y / 16)) & 0xFF);
 }
 
-static void sdl_expand_rgba(const game_fb *fb, realmrun_rect r, uint8_t *rgba)
+static const uint32_t *sdl_palette_rgba_lut(const uint8_t palette[768])
 {
+    static uint8_t cached_pal[768];
+    static uint32_t cached_lut[256];
+    static int valid;
+    if (!valid || memcmp(cached_pal, palette, sizeof cached_pal) != 0) {
+        for (int i = 0; i < 256; i++) {
+            const uint8_t *rgb = palette + 3u * i;
+            const uint8_t pixel[4] = {rgb[0], rgb[1], rgb[2], 255u};
+            memcpy(&cached_lut[i], pixel, 4);
+        }
+        memcpy(cached_pal, palette, sizeof cached_pal);
+        valid = 1;
+    }
+    return cached_lut;
+}
+
+static void sdl_expand_rgba_strided(const game_fb *fb, realmrun_rect r,
+                                    uint8_t *dst_base, int dst_stride_px)
+{
+    if (r.w <= 0 || r.h <= 0) return;
+    const uint32_t *lut = sdl_palette_rgba_lut(fb->palette);
     for (int y = 0; y < r.h; y++) {
         const uint8_t *src = fb->pixels + (size_t)(r.y + y) * fb->w + r.x;
-        uint8_t *dst = rgba + (size_t)y * r.w * 4;
-        for (int x = 0; x < r.w; x++, dst += 4) {
-            const uint8_t *rgb = fb->palette + 3u * src[x];
-            memcpy(dst, rgb, 3);
-            dst[3] = 255;
-        }
+        uint8_t *dst = dst_base + (size_t)y * dst_stride_px * 4;
+        for (int x = 0; x < r.w; x++)
+            memcpy(dst + 4 * (size_t)x, &lut[src[x]], 4);
     }
+}
+
+static void sdl_expand_rgba(const game_fb *fb, realmrun_rect r, uint8_t *rgba)
+{
+    sdl_expand_rgba_strided(fb, r, rgba, r.w);
+}
+
+static void sdl_expand_rgba_into(const game_fb *fb, realmrun_rect r,
+                                 uint8_t *full_rgba, int dst_stride_px)
+{
+    if (r.w <= 0 || r.h <= 0) return;
+    sdl_expand_rgba_strided(fb, r, full_rgba + ((size_t)r.y * dst_stride_px + r.x) * 4,
+                            dst_stride_px);
 }
 
 /* `scratch` must hold at least r.w * r.h RGBA pixels. */
@@ -208,17 +238,155 @@ typedef struct {
 
 static realmrun_options g_active_options;
 static realmrun_rotation g_rotation;
-static const float k_curvature = 0.06f;
 static int g_curved_presented;
+static int g_curved_sw;
+static int g_curved_sw_w, g_curved_sw_h;
+static SDL_ScaleMode g_curved_sw_scale;
+static int g_curved_out_w, g_curved_out_h;
+static SDL_Renderer *g_crt_scan_ren;
+static SDL_Texture *g_crt_scan_tex;
+static int g_crt_scan_h, g_crt_scan_fail_h;
+static SDL_Renderer *g_crt_scan_fail_ren;
+typedef struct {
+    SDL_Renderer *ren;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    Uint64 retry_at;
+#else
+    Uint32 retry_at;
+#endif
+} sdl_geom_cooldown;
+/* Slots: curved geometry, scanline overlay, full-width panel GPU pass. */
+static sdl_geom_cooldown g_curved_geom_cd[3];
+static SDL_Renderer *g_crt_scan_retry_ren;
+static int g_crt_scan_retry_h, g_crt_scan_retry_armed;
+static SDL_Rect g_curved_frame;
+static SDL_Rect g_curved_dst;
+static int g_curved_full_screen;
+static rr_curved_mesh g_curved_mesh;
+static int g_curved_mesh_valid;
+static uint64_t g_curved_mesh_gen;
+
+static int sdl_curved_geom_in_cooldown(SDL_Renderer *ren, int slot)
+{
+    if (slot < 0 || slot >= 3 || !ren || g_curved_geom_cd[slot].ren != ren) return 0;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (SDL_GetTicks64() < g_curved_geom_cd[slot].retry_at) return 1;
+#else
+    if ((int32_t)(SDL_GetTicks() - g_curved_geom_cd[slot].retry_at) < 0) return 1;
+#endif
+    g_curved_geom_cd[slot].ren = NULL;
+    return 0;
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+typedef struct {
+    uint64_t mesh_gen;
+    int c0, c1, r0, r1, slice_mode, nverts, nindices;
+    SDL_Vertex verts[(RR_CRT_MESH_MAX_COLS + 1) * (RR_CRT_MESH_MAX_ROWS + 1)];
+    int indices[6 * RR_CRT_MESH_MAX_COLS * RR_CRT_MESH_MAX_ROWS];
+} sdl_curved_slice_cache;
+
+static sdl_curved_slice_cache g_curved_slice_cache[6];
+static int g_curved_slice_next;
+#endif
+
+static void sdl_clear_curved_slice_cache(void)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    memset(g_curved_slice_cache, 0, sizeof(g_curved_slice_cache));
+    g_curved_slice_next = 0;
+#endif
+}
+
+static int sdl_curved_mesh_prepare(const rr_rect *frame, const rr_rect *split)
+{
+    if (!frame || frame->w <= 0 || frame->h <= 0) {
+        g_curved_mesh_valid = 0;
+        g_curved_mesh_gen = 0;
+        sdl_clear_curved_slice_cache();
+        return 0;
+    }
+    rr_rect eff_split = (split && split->w > 0 && split->h > 0 &&
+        (split->x != frame->x || split->y != frame->y ||
+         split->w != frame->w || split->h != frame->h)) ? *split : *frame;
+    if (g_curved_mesh_valid &&
+        g_curved_mesh.frame.x == frame->x && g_curved_mesh.frame.y == frame->y &&
+        g_curved_mesh.frame.w == frame->w && g_curved_mesh.frame.h == frame->h &&
+        g_curved_mesh.split.x == eff_split.x && g_curved_mesh.split.y == eff_split.y &&
+        g_curved_mesh.split.w == eff_split.w && g_curved_mesh.split.h == eff_split.h)
+        return 1;
+    g_curved_mesh_valid = rr_curved_mesh_init_split(&g_curved_mesh, frame, split);
+    if (g_curved_mesh_valid) {
+        if (++g_curved_mesh_gen == 0) {
+            g_curved_mesh_gen = 1;
+            sdl_clear_curved_slice_cache();
+        }
+    } else {
+        g_curved_mesh_gen = 0;
+        sdl_clear_curved_slice_cache();
+    }
+    return g_curved_mesh_valid;
+}
 
 typedef struct {
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     uint32_t *pixels;
     int w, h;
+    SDL_ScaleMode scale_mode;
+    int tex_dirty;
 } sdl_pixel_texture;
 
 static sdl_pixel_texture g_xbr_output, g_panel_left, g_panel_right;
+static SDL_Texture *g_sw_curved_tex;
+static SDL_ScaleMode g_sw_curved_scale_mode;
+static uint8_t *g_setup_prev_px;
+static size_t g_setup_prev_cap;
+static SDL_Renderer *g_setup_prev_ren;
+static int g_setup_prev_w, g_setup_prev_h, g_setup_prev_valid;
+static SDL_Renderer *g_sw_curved_ren;
+static int g_sw_curved_w, g_sw_curved_h;
+static int g_sw_curved_req_w, g_sw_curved_req_h;
+static int g_sw_curved_retry_armed;
+static int g_sw_curved_fail_armed, g_sw_curved_fail_w, g_sw_curved_fail_h;
+static SDL_Renderer *g_sw_curved_fail_ren;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+static Uint64 g_sw_curved_retry_at;
+static Uint64 g_sw_curved_fail_at;
+#else
+static Uint32 g_sw_curved_retry_at;
+static Uint32 g_sw_curved_fail_at;
+#endif
+static SDL_Rect g_sw_tex_frame, g_sw_tex_dst;
+static rr_rect g_sw_tex_left, g_sw_tex_right;
+static int g_sw_tex_src_w, g_sw_tex_src_h, g_sw_tex_pw[2], g_sw_tex_ph[2];
+static int g_sw_tex_panels, g_sw_tex_scan, g_sw_tex_nearest, g_sw_tex_xbr, g_sw_tex_valid;
+static int g_sw_tex_owner; /* 0 = none, 1 = setup, 2 = game */
+static uint8_t g_sw_tex_palette[768];
+
+static void sdl_setup_prev_free(void)
+{
+    free(g_setup_prev_px);
+    g_setup_prev_px = NULL;
+    g_setup_prev_cap = 0;
+    g_setup_prev_ren = NULL;
+    g_setup_prev_w = g_setup_prev_h = 0;
+    g_setup_prev_valid = 0;
+}
+static void sdl_sw_curved_free(void)
+{
+    if (g_sw_curved_tex) SDL_DestroyTexture(g_sw_curved_tex);
+    g_sw_curved_tex = NULL;
+    g_sw_curved_scale_mode = SDL_ScaleModeNearest;
+    g_sw_curved_ren = NULL;
+    g_sw_curved_w = g_sw_curved_h = 0;
+    g_sw_curved_req_w = g_sw_curved_req_h = 0;
+    g_sw_curved_retry_armed = 0; g_sw_curved_retry_at = 0;
+    g_sw_curved_fail_armed = 0; g_sw_curved_fail_ren = NULL;
+    g_sw_curved_fail_w = g_sw_curved_fail_h = 0; g_sw_curved_fail_at = 0;
+    g_sw_tex_valid = 0;
+    g_sw_tex_owner = 0;
+}
 static int g_setup_panel_ready[2];
 static int g_setup_panel_mode[2] = {-1, -1};
 static int g_game_panel_ready[2];
@@ -230,6 +398,9 @@ static uint64_t g_panel_episode_gen;
 static uint8_t *g_xbr_source;
 static size_t g_xbr_source_capacity;
 static int g_xbr_valid;
+static int g_xbr_owner; /* 0 = none, 1 = setup, 2 = game */
+static uint8_t g_xbr_palette[768];
+static int g_xbr_palette_valid;
 static rr_protocol g_panel_protocol;
 static const realmrun_frontend_session *g_panel_proto_fs;
 static int last_human_side = -1;
@@ -243,6 +414,10 @@ static void sdl_reset_side_panels(void)
 {
     rr_protocol_reset(&g_panel_protocol);
     sdl_reset_game_panel_cache();
+    g_sw_tex_valid = 0;
+    g_sw_tex_owner = 0;
+    g_xbr_valid = 0;
+    g_xbr_owner = 0;
 }
 
 static void sdl_reset_game_panel_cache(void)
@@ -265,62 +440,148 @@ static void sdl_pixel_texture_free(sdl_pixel_texture *surface)
 
 static void sdl_drop_cached_textures(void)
 {
+    sdl_sw_curved_free();
+    sdl_setup_prev_free();
+    sdl_clear_curved_slice_cache();
+    if (g_crt_scan_tex) SDL_DestroyTexture(g_crt_scan_tex);
+    g_crt_scan_tex = NULL;
+    g_crt_scan_ren = NULL;
+    g_crt_scan_h = g_crt_scan_fail_h = 0;
+    g_crt_scan_fail_ren = NULL;
+    memset(g_curved_geom_cd, 0, sizeof g_curved_geom_cd);
+    g_crt_scan_retry_armed = 0;
+    g_crt_scan_retry_ren = NULL;
+    g_crt_scan_retry_h = 0;
     sdl_pixel_texture_free(&g_xbr_output);
     sdl_pixel_texture_free(&g_panel_left);
     sdl_pixel_texture_free(&g_panel_right);
     g_xbr_valid = 0;
+    g_xbr_owner = 0;
+    g_xbr_palette_valid = 0;
 }
 
-static int sdl_pixel_texture_prepare(sdl_pixel_texture *surface, SDL_Renderer *ren,
-                                      int w, int h, Uint32 format, SDL_ScaleMode filter)
+static int sdl_pixel_texture_prepare_ex(sdl_pixel_texture *surface, SDL_Renderer *ren,
+                                        int w, int h, Uint32 format, SDL_ScaleMode filter,
+                                        int need_texture)
 {
-    if (surface->renderer == ren && surface->w == w && surface->h == h)
-        return 1;
-    sdl_pixel_texture_free(surface);
-    if (w <= 0 || h <= 0 || w > INT_MAX / 4 || (size_t)w > SIZE_MAX / 4 / h)
-        return 0;
-    surface->texture = SDL_CreateTexture(ren, format, SDL_TEXTUREACCESS_STREAMING, w, h);
-    if (!surface->texture)
-        return 0;
-    surface->pixels = malloc((size_t)w * h * 4);
-    if (!surface->pixels || SDL_SetTextureScaleMode(surface->texture, filter) != 0) {
-        sdl_pixel_texture_free(surface);
-        return 0;
+    if (!surface->pixels || surface->renderer != ren || surface->w != w || surface->h != h) {
+        if (w <= 0 || h <= 0 || w > INT_MAX / 4 || (size_t)w > SIZE_MAX / 4 / h)
+            return 0;
+        uint32_t *pixels = realloc(surface->pixels, (size_t)w * h * 4);
+        if (!pixels) return 0;
+        surface->pixels = pixels;
+        surface->renderer = ren;
+        surface->w = w;
+        surface->h = h;
+        surface->tex_dirty = 1;
+        if (surface->texture) {
+            SDL_DestroyTexture(surface->texture);
+            surface->texture = NULL;
+        }
     }
-    surface->renderer = ren;
-    surface->w = w;
-    surface->h = h;
+    if (!need_texture) {
+        surface->tex_dirty = 1;
+        return 1;
+    }
+    if (surface->texture) return 1;
+    SDL_Texture *texture = SDL_CreateTexture(ren, format, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!texture) return 0;
+    SDL_ScaleMode applied = filter;
+    if (SDL_SetTextureScaleMode(texture, applied) != 0) {
+        if (applied == SDL_ScaleModeNearest ||
+            SDL_SetTextureScaleMode(texture, SDL_ScaleModeNearest) != 0) {
+            SDL_DestroyTexture(texture);
+            return 0;
+        }
+        applied = SDL_ScaleModeNearest;
+    }
+    surface->texture = texture;
+    surface->scale_mode = applied;
+    surface->tex_dirty = 1;
     return 1;
 }
 
+static int sdl_pixel_texture_prepare(sdl_pixel_texture *surface, SDL_Renderer *ren,
+                                     int w, int h, Uint32 format, SDL_ScaleMode filter)
+{
+    return sdl_pixel_texture_prepare_ex(surface, ren, w, h, format, filter, 1);
+}
+
+static realmrun_rect sdl_xbr_clip_rect(realmrun_rect r, int w, int h)
+{
+    int64_t x0 = r.x, y0 = r.y;
+    int64_t x1 = x0 + r.w, y1 = y0 + r.h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x1 <= x0 || y1 <= y0) return (realmrun_rect){0, 0, 0, 0};
+    return (realmrun_rect){(int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0)};
+}
+
 static SDL_Texture *sdl_frame_texture(SDL_Renderer *ren, SDL_Texture *tex,
-                                       const game_fb *fb, int uploaded)
+                                       const game_fb *fb, const realmrun_rect *dirty,
+                                       int ndirty, int dirty_full, int owner_tag)
 {
     if (!realmrun_options_display_xbr(&g_active_options)) {
         g_xbr_valid = 0;
+        g_xbr_owner = 0;
+        g_xbr_palette_valid = 0;
         return tex;
     }
     sdl_pixel_texture *scaled = &g_xbr_output;
     int w = 2 * fb->w, h = 2 * fb->h;
-    if (uploaded || scaled->renderer != ren || scaled->w != w || scaled->h != h)
-        g_xbr_valid = 0;
-    if (!g_xbr_valid) {
-        if (!sdl_pixel_texture_prepare(scaled, ren, w, h, SDL_PIXELFORMAT_RGBA32,
-                                       SDL_ScaleModeLinear))
-            return tex;
-        size_t bytes = (size_t)fb->w * fb->h * 4;
-        if (bytes > g_xbr_source_capacity) {
-            uint8_t *rgba = realloc(g_xbr_source, bytes);
-            if (!rgba) return tex;
-            g_xbr_source = rgba;
-            g_xbr_source_capacity = bytes;
+    size_t bytes = (size_t)fb->w * (size_t)fb->h * 4u;
+    if (g_xbr_valid && g_xbr_owner == owner_tag && !dirty_full && g_xbr_palette_valid &&
+        scaled->texture && scaled->pixels && (ndirty == 0 || dirty) &&
+        scaled->renderer == ren && scaled->w == w && scaled->h == h &&
+        g_xbr_source && g_xbr_source_capacity >= bytes &&
+        memcmp(g_xbr_palette, fb->palette, 768) == 0) {
+        if (ndirty <= 0) return scaled->texture;
+        for (int i = 0; i < ndirty; i++) {
+            realmrun_rect r = sdl_xbr_clip_rect(dirty[i], fb->w, fb->h);
+            if (r.w > 0 && r.h > 0)
+                sdl_expand_rgba_into(fb, r, g_xbr_source, fb->w);
         }
-        sdl_expand_rgba(fb, (realmrun_rect){0, 0, fb->w, fb->h}, g_xbr_source);
-        if (!realmrun_xbr_scale(g_xbr_source, fb->w, fb->h, (uint8_t *)scaled->pixels, 2) ||
-            SDL_UpdateTexture(scaled->texture, NULL, scaled->pixels, w * 4) != 0)
-            return tex;
-        g_xbr_valid = 1;
+        for (int i = 0; i < ndirty; i++) {
+            realmrun_rect r = sdl_xbr_clip_rect(dirty[i], fb->w, fb->h);
+            if (r.w <= 0 || r.h <= 0) continue;
+            int hx0 = r.x > 2 ? r.x - 2 : 0;
+            int hy0 = r.y > 2 ? r.y - 2 : 0;
+            int hx1 = fb->w - (r.x + r.w) > 2 ? r.x + r.w + 2 : fb->w;
+            int hy1 = fb->h - (r.y + r.h) > 2 ? r.y + r.h + 2 : fb->h;
+            SDL_Rect sr2 = {hx0 * 2, hy0 * 2, (hx1 - hx0) * 2, (hy1 - hy0) * 2};
+            const uint8_t *sub_px = (const uint8_t *)(scaled->pixels +
+                (size_t)sr2.y * (size_t)w + (size_t)sr2.x);
+            if (!realmrun_xbr_scale_rect(g_xbr_source, fb->w, fb->h,
+                                         (uint8_t *)scaled->pixels, 2,
+                                         hx0, hy0, hx1 - hx0, hy1 - hy0) ||
+                SDL_UpdateTexture(scaled->texture, &sr2, sub_px, w * 4) != 0) {
+                g_xbr_valid = g_xbr_palette_valid = 0;
+                g_xbr_owner = 0;
+                return tex;
+            }
+        }
+        return scaled->texture;
     }
+    g_xbr_valid = g_xbr_palette_valid = 0;
+    g_xbr_owner = 0;
+    if (!sdl_pixel_texture_prepare(scaled, ren, w, h, SDL_PIXELFORMAT_RGBA32,
+                                   SDL_ScaleModeLinear)) return tex;
+    if (bytes > g_xbr_source_capacity) {
+        uint8_t *rgba = realloc(g_xbr_source, bytes);
+        if (!rgba) return tex;
+        g_xbr_source = rgba;
+        g_xbr_source_capacity = bytes;
+    }
+    sdl_expand_rgba(fb, (realmrun_rect){0, 0, fb->w, fb->h}, g_xbr_source);
+    if (!realmrun_xbr_scale(g_xbr_source, fb->w, fb->h, (uint8_t *)scaled->pixels, 2) ||
+        SDL_UpdateTexture(scaled->texture, NULL, scaled->pixels, w * 4) != 0)
+        return tex;
+    memcpy(g_xbr_palette, fb->palette, 768);
+    g_xbr_palette_valid = 1;
+    g_xbr_valid = 1;
+    g_xbr_owner = owner_tag;
     return scaled->texture;
 }
 
@@ -363,54 +624,766 @@ static void sdl_compute_present_dst(int fb_w, int fb_h, int out_w, int out_h,
     *out_dst = dst;
 }
 
-#if SDL_VERSION_ATLEAST(2, 0, 18)
-static int sdl_copy_curved(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst)
+static int sdl_side_panels_visible(int out_w, int out_h, const SDL_Rect *dst,
+                                   rr_rect *left, rr_rect *right, int *scale)
 {
-    enum { COLS = 32, ROWS = 24, STRIDE = COLS + 1 };
-    SDL_Vertex vertices[STRIDE * (ROWS + 1)];
-    int indices[6 * COLS * ROWS];
-    int n = 0;
-    for (int row = 0; row <= ROWS; row++) {
-        float ty = (float)row / ROWS;
-        float v = 2.0f * ty - 1.0f;
-        for (int col = 0; col <= COLS; col++) {
-            float tx = (float)col / COLS;
-            float u = 2.0f * tx - 1.0f;
-            float x = dst->x + 0.5f * dst->w * (1.0f + u * (1.0f - k_curvature * v * v));
-            float y = dst->y + 0.5f * dst->h * (1.0f + v * (1.0f - k_curvature * u * u));
-            Uint8 shade = (Uint8)(255.0f * (1.0f - 0.28f * (u * u + v * v) / 2.0f));
-            int i = row * STRIDE + col;
-            vertices[i] = (SDL_Vertex){{x, y}, {shade, shade, shade, 255}, {tx, ty}};
-            if (row < ROWS && col < COLS) {
-                indices[n++] = i;
-                indices[n++] = i + 1;
-                indices[n++] = i + STRIDE;
-                indices[n++] = i + 1;
-                indices[n++] = i + STRIDE + 1;
-                indices[n++] = i + STRIDE;
+    return g_rotation == REALMRUN_ROT_0 && g_active_options.side_panels &&
+           (int64_t)out_w * 3 > (int64_t)out_h * 4 &&
+           rr_sidepanel_layout(out_w, out_h, dst->x, dst->y, dst->w, dst->h,
+                               left, right, scale);
+}
+
+/* Software renderers use pixel-exact sdl_present_curved_sw instead of
+ * integer-truncated SDL_RenderGeometry. */
+static int sdl_renderer_is_software(SDL_Renderer *ren)
+{
+    SDL_RendererInfo info;
+    return SDL_GetRendererInfo(ren, &info) == 0 &&
+           (info.flags & SDL_RENDERER_SOFTWARE) != 0;
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+static Uint64 g_crt_scan_retry_at;
+
+static SDL_Texture *sdl_crt_scan_texture(SDL_Renderer *ren, int frame_h)
+{
+    if (frame_h < 2 || frame_h > 16384) return NULL;
+    int tex_h = frame_h;
+    if (g_crt_scan_fail_ren == ren && g_crt_scan_fail_h == tex_h) return NULL;
+    if (g_crt_scan_retry_armed && g_crt_scan_retry_ren == ren &&
+        g_crt_scan_retry_h == tex_h) {
+        if (SDL_GetTicks64() < g_crt_scan_retry_at) return NULL;
+        g_crt_scan_retry_armed = 0;
+    }
+    if (g_crt_scan_tex && g_crt_scan_ren == ren && g_crt_scan_h == tex_h)
+        return g_crt_scan_tex;
+    if (g_crt_scan_tex) SDL_DestroyTexture(g_crt_scan_tex);
+    g_crt_scan_tex = NULL;
+    g_crt_scan_ren = ren;
+    g_crt_scan_h = 0;
+    SDL_RendererInfo info;
+    if (SDL_GetRendererInfo(ren, &info) == 0 && info.max_texture_height > 0 &&
+        tex_h > info.max_texture_height) {
+        g_crt_scan_fail_ren = ren;
+        g_crt_scan_fail_h = tex_h;
+        return NULL;
+    }
+    g_crt_scan_fail_ren = NULL;
+    g_crt_scan_fail_h = 0;
+    g_crt_scan_retry_armed = 0;
+    int step = tex_h / 240;
+    if (step < 2) step = 2;
+    Uint8 *pixels = calloc((size_t)tex_h, 4);
+    if (!pixels) {
+        g_crt_scan_retry_ren = ren;
+        g_crt_scan_retry_h = tex_h;
+        g_crt_scan_retry_at = SDL_GetTicks64() + 1000u;
+        g_crt_scan_retry_armed = 1;
+        return NULL;
+    }
+    for (int y = 0; y < tex_h; ++y)
+        pixels[y * 4 + 3] = (y % step == 1) ? 44 : 0;
+    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_STATIC, 1, tex_h);
+    int upload_failed = !tex || SDL_UpdateTexture(tex, NULL, pixels, 4) != 0;
+    free(pixels);
+    if (upload_failed || SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND) != 0) {
+        if (tex) SDL_DestroyTexture(tex);
+        g_crt_scan_retry_ren = ren;
+        g_crt_scan_retry_h = tex_h;
+        g_crt_scan_retry_at = SDL_GetTicks64() + 1000u;
+        g_crt_scan_retry_armed = 1;
+        return NULL;
+    }
+    (void)SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+    g_crt_scan_tex = tex;
+    g_crt_scan_h = tex_h;
+    g_crt_scan_fail_ren = NULL;
+    g_crt_scan_fail_h = 0;
+    g_crt_scan_retry_armed = 0;
+    return tex;
+}
+
+static void sdl_curved_geom_set_cooldown(SDL_Renderer *ren, int slot, int failed)
+{
+    if (slot < 0 || slot >= 3) return;
+    if (failed) {
+        g_curved_geom_cd[slot].ren = ren;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        g_curved_geom_cd[slot].retry_at = SDL_GetTicks64() + 1000u;
+#else
+        g_curved_geom_cd[slot].retry_at = SDL_GetTicks() + 1000u;
+#endif
+    } else if (g_curved_geom_cd[slot].ren == ren) {
+        g_curved_geom_cd[slot].ren = NULL;
+    }
+}
+
+static int sdl_curved_render_geom(SDL_Renderer *ren, SDL_Texture *tex,
+                                  const SDL_Vertex *verts, int nverts,
+                                  const int *indices, int nindices,
+                                  int slot)
+{
+    int rc = SDL_RenderGeometry(ren, tex, verts, nverts, indices, nindices);
+    sdl_curved_geom_set_cooldown(ren, slot, rc != 0);
+    return rc;
+}
+
+static int sdl_render_curved_slice(SDL_Renderer *ren, SDL_Texture *tex,
+                                   const rr_curved_mesh *mesh, int c0, int c1, int r0, int r1,
+                                   int slice_mode, int cd_slot)
+{
+    if ((!tex && slice_mode != 2) || !mesh || c0 < 0 || c1 > mesh->cols || c0 >= c1 ||
+        r0 < 0 || r1 > mesh->rows || r0 >= r1 ||
+        mesh->cols > RR_CRT_MESH_MAX_COLS || mesh->rows > RR_CRT_MESH_MAX_ROWS)
+        return -1;
+    double u_lo = mesh->u[c0], u_span = mesh->u[c1] - u_lo;
+    double v_lo = mesh->v[r0], v_span = mesh->v[r1] - v_lo;
+    if (u_span <= 0.0f || v_span <= 0.0f) return -1;
+    sdl_curved_slice_cache *slot = NULL;
+    if (mesh == &g_curved_mesh && g_curved_mesh_gen != 0) {
+        for (int i = 0; i < 6; i++) {
+            sdl_curved_slice_cache *cached = &g_curved_slice_cache[i];
+            if (cached->mesh_gen == g_curved_mesh_gen && cached->c0 == c0 &&
+                cached->c1 == c1 && cached->r0 == r0 && cached->r1 == r1 &&
+                cached->slice_mode == slice_mode)
+                return sdl_curved_render_geom(ren, slice_mode == 2 ? NULL : tex,
+                                          cached->verts, cached->nverts,
+                                          cached->indices, cached->nindices, cd_slot);
+        }
+        slot = &g_curved_slice_cache[g_curved_slice_next];
+        g_curved_slice_next = (g_curved_slice_next + 1) % 6;
+    }
+    SDL_Vertex vertices[(RR_CRT_MESH_MAX_COLS + 1) * (RR_CRT_MESH_MAX_ROWS + 1)];
+    int indices[6 * RR_CRT_MESH_MAX_COLS * RR_CRT_MESH_MAX_ROWS];
+    int stride = c1 - c0 + 1, n = 0;
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            int idx = (r - r0) * stride + (c - c0);
+            float tx = c == c0 ? 0.0f : c == c1 ? 1.0f : (float)((mesh->u[c] - u_lo) / u_span);
+            float ty = r == r0 ? 0.0f : r == r1 ? 1.0f : (float)((mesh->v[r] - v_lo) / v_span);
+            if (slice_mode == 1) {
+                tx = 0.5f;
+                ty = (float)(0.5 * (mesh->v[r] + 1.0));
+                if (ty < 0.0f) ty = 0.0f;
+                if (ty > 1.0f) ty = 1.0f;
+            }
+            float x = mesh->x[r][c] + (float)mesh->frame.x;
+            float y = mesh->y[r][c] + (float)mesh->frame.y;
+            uint8_t shade = slice_mode == 1 ? 255 : mesh->shade[r][c];
+            SDL_Color color = slice_mode == 2
+                ? (SDL_Color){(Uint8)(18u * shade / 255u), (Uint8)(20u * shade / 255u),
+                              (Uint8)(28u * shade / 255u), 255}
+                : (SDL_Color){shade, shade, shade, 255};
+            SDL_FPoint tex_coord = slice_mode == 2 ? (SDL_FPoint){0.0f, 0.0f} : (SDL_FPoint){tx, ty};
+            vertices[idx] = (SDL_Vertex){{x, y}, color, tex_coord};
+            if (r < r1 && c < c1) {
+                indices[n++] = idx; indices[n++] = idx + 1; indices[n++] = idx + stride;
+                indices[n++] = idx + 1; indices[n++] = idx + stride + 1; indices[n++] = idx + stride;
             }
         }
     }
-    return SDL_RenderGeometry(ren, tex, vertices, STRIDE * (ROWS + 1), indices, n);
+    int nverts = (r1 - r0 + 1) * stride;
+    if (slot) {
+        slot->c0 = c0; slot->c1 = c1; slot->r0 = r0; slot->r1 = r1;
+        slot->slice_mode = slice_mode; slot->nverts = nverts; slot->nindices = n;
+        memcpy(slot->verts, vertices, (size_t)nverts * sizeof(*vertices));
+        memcpy(slot->indices, indices, (size_t)n * sizeof(*indices));
+        slot->mesh_gen = g_curved_mesh_gen;
+        return sdl_curved_render_geom(ren, slice_mode == 2 ? NULL : tex, slot->verts,
+                                  slot->nverts, slot->indices, slot->nindices, cd_slot);
+    }
+    return sdl_curved_render_geom(ren, slice_mode == 2 ? NULL : tex, vertices, nverts, indices, n,
+                                  cd_slot);
+}
+
+static int sdl_copy_curved(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst)
+{
+    if (!tex || !dst || dst->w <= 0 || dst->h <= 0) return -1;
+    rr_rect frame = {dst->x, dst->y, dst->w, dst->h};
+    if (!sdl_curved_mesh_prepare(&frame, NULL)) return -1;
+    if (sdl_render_curved_slice(ren, tex, &g_curved_mesh, 0, g_curved_mesh.cols, 0, g_curved_mesh.rows, 0, 0) != 0)
+        return -1;
+    return 0;
+}
+
+static int sdl_copy_frame_curved_full(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst,
+                                      int out_w, int out_h)
+{
+    g_curved_presented = 0;
+    g_curved_sw = 0;
+    g_curved_sw_w = g_curved_sw_h = 0;
+    g_curved_sw_scale = SDL_ScaleModeNearest;
+    g_curved_out_w = g_curved_out_h = 0;
+    g_curved_full_screen = 0;
+    g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+    g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+    if (!dst || dst->w <= 0 || dst->h <= 0 || out_w <= 0 || out_h <= 0) return -1;
+    rr_rect frame = {0, 0, out_w, out_h};
+    rr_rect split = {dst->x, dst->y, dst->w, dst->h};
+    if (!sdl_curved_mesh_prepare(&frame, &split) ||
+        g_curved_mesh.split_c0 <= 0 || g_curved_mesh.split_c0 >= g_curved_mesh.split_c1 ||
+        g_curved_mesh.split_c1 >= g_curved_mesh.cols ||
+        g_curved_mesh.split_r0 >= g_curved_mesh.split_r1)
+        return -1;
+    if (sdl_render_curved_slice(ren, tex, &g_curved_mesh, g_curved_mesh.split_c0,
+                                g_curved_mesh.split_c1, g_curved_mesh.split_r0,
+                                g_curved_mesh.split_r1, 0, 2) != 0)
+        return -1;
+    if (g_curved_mesh.split_r0 > 0 &&
+        sdl_render_curved_slice(ren, NULL, &g_curved_mesh, g_curved_mesh.split_c0,
+                                g_curved_mesh.split_c1, 0, g_curved_mesh.split_r0, 2, 2) != 0)
+        return -1;
+    if (g_curved_mesh.split_r1 < g_curved_mesh.rows &&
+        sdl_render_curved_slice(ren, NULL, &g_curved_mesh, g_curved_mesh.split_c0,
+                                g_curved_mesh.split_c1, g_curved_mesh.split_r1, g_curved_mesh.rows, 2, 2) != 0)
+        return -1;
+    g_curved_presented = 1;
+    g_curved_out_w = out_w;
+    g_curved_out_h = out_h;
+    g_curved_full_screen = 1;
+    g_curved_frame = (SDL_Rect){0, 0, out_w, out_h};
+    g_curved_dst = *dst;
+    return 0;
 }
 #endif
 
-static int sdl_copy_frame(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *dst)
+static int sdl_sw_rect_equal(int ax, int ay, int aw, int ah,
+                             int bx, int by, int bw, int bh)
+{
+    return ax == bx && ay == by && aw == bw && ah == bh;
+}
+#define SW_RECT_EQ(a, b) sdl_sw_rect_equal((a).x, (a).y, (a).w, (a).h, \
+                                           (b).x, (b).y, (b).w, (b).h)
+
+static void sdl_sw_coord(double t, int size, int linear, uint16_t *base, uint8_t *frac)
+{
+    double pos = t * size - (linear ? 0.5 : 0.0);
+    if (pos < 0.0) pos = 0.0;
+    if (pos > size - 1) pos = size - 1;
+    int n = (int)floor(pos);
+    *base = (uint16_t)n;
+    *frac = linear && n < size - 1 ? (uint8_t)floor((pos - n) * 255.0 + 0.5) : 0;
+}
+
+static SDL_Rect sdl_sw_curved_bbox(const SDL_Rect *frame, int tex_w, int tex_h,
+                                   double flat_x0, double flat_y0,
+                                   double flat_x1, double flat_y1)
+{
+    if (tex_w <= 0 || tex_h <= 0) return (SDL_Rect){0, 0, 0, 0};
+    double u0 = 2.0 * (flat_x0 - frame->x) / frame->w - 1.0;
+    double u1 = 2.0 * (flat_x1 - frame->x) / frame->w - 1.0;
+    double v0 = 2.0 * (flat_y0 - frame->y) / frame->h - 1.0;
+    double v1 = 2.0 * (flat_y1 - frame->y) / frame->h - 1.0;
+    if (u0 > u1) { double t = u0; u0 = u1; u1 = t; }
+    if (v0 > v1) { double t = v0; v0 = v1; v1 = t; }
+    if (u1 < -1.0 || u0 > 1.0 || v1 < -1.0 || v0 > 1.0)
+        return (SDL_Rect){0, 0, 0, 0};
+    u0 = fmax(-1.0, u0); u1 = fmin(1.0, u1);
+    v0 = fmax(-1.0, v0); v1 = fmin(1.0, v1);
+    double us[3] = {u0, u1, 0.0}, vs[3] = {v0, v1, 0.0};
+    int nu = 2 + (u0 < 0.0 && u1 > 0.0), nv = 2 + (v0 < 0.0 && v1 > 0.0);
+    rr_rect tex_rr = {0, 0, tex_w, tex_h};
+    double min_x = tex_w, min_y = tex_h, max_x = 0, max_y = 0;
+    for (int j = 0; j < nv; ++j) for (int i = 0; i < nu; ++i) {
+        float px, py;
+        rr_curved_project((float)us[i], (float)vs[j], &tex_rr, &px, &py, NULL);
+        double x = px, y = py;
+        min_x = fmin(min_x, x); max_x = fmax(max_x, x);
+        min_y = fmin(min_y, y); max_y = fmax(max_y, y);
+    }
+    double pad_x = ceil((double)tex_w / 64.0) + 2.0;
+    double pad_y = ceil((double)tex_h / 64.0) + 2.0;
+    int x0 = (int)fmax(0.0, fmin((double)tex_w, floor(min_x) - pad_x));
+    int y0 = (int)fmax(0.0, fmin((double)tex_h, floor(min_y) - pad_y));
+    int x1 = (int)fmax(0.0, fmin((double)tex_w, ceil(max_x) + pad_x));
+    int y1 = (int)fmax(0.0, fmin((double)tex_h, ceil(max_y) + pad_y));
+    return x1 > x0 && y1 > y0 ? (SDL_Rect){x0, y0, x1 - x0, y1 - y0} :
+                                (SDL_Rect){0, 0, 0, 0};
+}
+
+static float g_sw_inv_uv[65][65][2];
+static int g_sw_inv_ready;
+
+static void sdl_sw_inv_init(void)
+{
+    if (g_sw_inv_ready) return;
+    for (int iy = 0; iy <= 64; ++iy) {
+        double py = -1.0 + 2.0 * iy / 64.0;
+        for (int ix = 0; ix <= 64; ++ix) {
+            double px = -1.0 + 2.0 * ix / 64.0;
+            double u = px, v = py;
+            for (int i = 0; i < 6; ++i) {
+                double dv = fmax(0.25, 1.0 - (double)RR_CRT_CURVATURE * v * v);
+                u = px / dv;
+                double du = fmax(0.25, 1.0 - (double)RR_CRT_CURVATURE * u * u);
+                v = py / du;
+            }
+            g_sw_inv_uv[iy][ix][0] = (float)u;
+            g_sw_inv_uv[iy][ix][1] = (float)v;
+        }
+    }
+    g_sw_inv_ready = 1;
+}
+
+static void sdl_sw_inv_eval_row(int ly, double scale_y, int *out_iy, double *out_fy)
+{
+    double gy = fmax(0.0, fmin(64.0, ((double)ly + 0.5) * scale_y));
+    *out_iy = gy >= 64.0 ? 63 : (int)gy;
+    *out_fy = gy - *out_iy;
+}
+
+static int sdl_sw_inv_sample(int lx, int ly, const SDL_Rect *frame, double scale_x,
+                             int iy, double fy_w, double *out_u, double *out_v)
+{
+    double gx = fmax(0.0, fmin(64.0, ((double)lx + 0.5) * scale_x));
+    int ix = gx >= 64.0 ? 63 : (int)gx;
+    double fx_w = gx - ix;
+    const float *tl = g_sw_inv_uv[iy][ix], *tr = g_sw_inv_uv[iy][ix + 1];
+    const float *bl = g_sw_inv_uv[iy + 1][ix], *br = g_sw_inv_uv[iy + 1][ix + 1];
+    double u = (1.0 - fy_w) * ((1.0 - fx_w) * tl[0] + fx_w * tr[0]) +
+                       fy_w * ((1.0 - fx_w) * bl[0] + fx_w * br[0]);
+    double v = (1.0 - fy_w) * ((1.0 - fx_w) * tl[1] + fx_w * tr[1]) +
+                       fy_w * ((1.0 - fx_w) * bl[1] + fx_w * br[1]);
+    *out_u = u;
+    *out_v = v;
+    return lx >= 0 && lx < frame->w && ly >= 0 && ly < frame->h &&
+           u >= -1.0 && u <= 1.0 && v >= -1.0 && v <= 1.0;
+}
+
+static int sdl_sw_unproject_lut(int px, int py, const SDL_Rect *frame,
+                                int tex_w, int tex_h, int snap_nearest, double *out_u, double *out_v)
+{
+    if (frame->w <= 0 || frame->h <= 0) {
+        *out_u = *out_v = 0.0;
+        return 0;
+    }
+    sdl_sw_inv_init();
+    int lx = px - frame->x, ly = py - frame->y;
+    double nx = ((double)lx + 0.5) / (double)frame->w;
+    double ny = ((double)ly + 0.5) / (double)frame->h;
+    if (tex_w > 0 && tex_w < frame->w) {
+        if (snap_nearest && lx >= 0 && lx < frame->w) {
+            int tx = (int)floor(((double)lx + 0.5) * (double)tex_w / (double)frame->w);
+            if (tx < 0) tx = 0;
+            else if (tx >= tex_w) tx = tex_w - 1;
+            nx = ((double)tx + 0.5) / (double)tex_w;
+        } else {
+            nx = fmax(0.5 / (double)tex_w, fmin(1.0 - 0.5 / (double)tex_w, nx));
+        }
+    }
+    if (tex_h > 0 && tex_h < frame->h) {
+        if (snap_nearest && ly >= 0 && ly < frame->h) {
+            int ty = (int)floor(((double)ly + 0.5) * (double)tex_h / (double)frame->h);
+            if (ty < 0) ty = 0;
+            else if (ty >= tex_h) ty = tex_h - 1;
+            ny = ((double)ty + 0.5) / (double)tex_h;
+        } else {
+            ny = fmax(0.5 / (double)tex_h, fmin(1.0 - 0.5 / (double)tex_h, ny));
+        }
+    }
+    double gx = fmax(0.0, fmin(64.0, nx * 64.0)), gy = fmax(0.0, fmin(64.0, ny * 64.0));
+    int ix = gx >= 64.0 ? 63 : (int)gx, iy = gy >= 64.0 ? 63 : (int)gy;
+    double fx_w = gx - ix, fy_w = gy - iy;
+    const float *tl = g_sw_inv_uv[iy][ix], *tr = g_sw_inv_uv[iy][ix + 1];
+    const float *bl = g_sw_inv_uv[iy + 1][ix], *br = g_sw_inv_uv[iy + 1][ix + 1];
+    double u = (1.0 - fy_w) * ((1.0 - fx_w) * tl[0] + fx_w * tr[0]) +
+                       fy_w * ((1.0 - fx_w) * bl[0] + fx_w * br[0]);
+    double v = (1.0 - fy_w) * ((1.0 - fx_w) * tl[1] + fx_w * tr[1]) +
+                       fy_w * ((1.0 - fx_w) * bl[1] + fx_w * br[1]);
+    *out_u = u; *out_v = v;
+    return lx >= 0 && lx < frame->w && ly >= 0 && ly < frame->h &&
+           u >= -1.0 && u <= 1.0 && v >= -1.0 && v <= 1.0;
+}
+
+static void sdl_sw_curved_fill_subrect(uint8_t *locked, int pitch, const SDL_Rect *sub,
+                                       const SDL_Rect *frame, int tex_w, int tex_h,
+                                       const SDL_Rect *dst,
+                                       rr_rect left, rr_rect right, int pw0, int pw1,
+                                       int ph0, int ph1, int panels_shown, int scanlines,
+                                       int nearest, int xbr, const uint8_t *source,
+                                       int src_w, int src_h, const game_fb *fb)
+{
+    sdl_sw_inv_init();
+    SDL_Rect tex_rect = {0, 0, tex_w, tex_h};
+    double scale_x = 64.0 / (double)tex_w, scale_y = 64.0 / (double)tex_h;
+    double inv_dw = 1.0 / dst->w, inv_dh = 1.0 / dst->h;
+    double inv_lw = left.w > 0 ? 1.0 / left.w : 0.0;
+    double inv_lh = left.h > 0 ? 1.0 / left.h : 0.0;
+    double inv_rw = right.w > 0 ? 1.0 / right.w : 0.0;
+    double inv_rh = right.h > 0 ? 1.0 / right.h : 0.0;
+    int step = tex_h / 240;
+    if (step < 2) step = 2;
+    for (int ry = 0; ry < sub->h; ++ry) {
+        int y = sub->y + ry;
+        int iy;
+        double fy_w;
+        sdl_sw_inv_eval_row(y, scale_y, &iy, &fy_w);
+        for (int rx = 0; rx < sub->w; ++rx) {
+            uint8_t *out = locked + (size_t)ry * (size_t)pitch + 4u * (size_t)rx;
+            unsigned rgb[3] = {0, 0, 0}, mul = 0;
+            int x = sub->x + rx;
+            double u, v;
+            if (sdl_sw_inv_sample(x, y, &tex_rect, scale_x, iy, fy_w, &u, &v)) {
+                double fx = 0.5 * (u + 1.0) * frame->w + frame->x;
+                double fy = 0.5 * (v + 1.0) * frame->h + frame->y;
+                double vig = 1.0 - 0.14 * (u * u + v * v);
+                mul = (unsigned)(255.0 * fmax(0.0, fmin(1.0, vig)));
+                int sy_scan = (int)(0.5 * (v + 1.0) * tex_h);
+                if (scanlines && sy_scan >= 0 && sy_scan < tex_h && sy_scan % step == 1)
+                    mul = mul * 211u / 255u;
+                double tx = (fx - dst->x) * inv_dw, ty = (fy - dst->y) * inv_dh;
+                const uint32_t *u32 = NULL;
+                int w = src_w, h = src_h, linear = !nearest, sample = 1;
+                if (!(tx >= 0.0 && tx < 1.0 && ty >= 0.0 && ty < 1.0)) {
+                    if (panels_shown && (fx < dst->x || fx >= (double)dst->x + dst->w)) {
+                        int side = fx < dst->x ? 0 : 1;
+                        rr_rect rect = side ? right : left;
+                        u32 = side ? g_panel_right.pixels : g_panel_left.pixels;
+                        w = side ? pw1 : pw0; h = side ? ph1 : ph0;
+                        tx = (fx - rect.x) * (side ? inv_rw : inv_lw);
+                        ty = (fy - rect.y) * (side ? inv_rh : inv_lh);
+                        linear = 1;
+                    } else {
+                        rgb[0] = 18; rgb[1] = 20; rgb[2] = 28;
+                        sample = 0;
+                    }
+                }
+                if (sample) {
+                    uint16_t sx, sy; uint8_t frac_x, frac_y;
+                    sdl_sw_coord(tx, w, linear, &sx, &frac_x);
+                    sdl_sw_coord(ty, h, linear, &sy, &frac_y);
+                    unsigned wx[2] = {255u - frac_x, frac_x}, wy[2] = {255u - frac_y, frac_y};
+                    size_t idx = (size_t)sy * (size_t)w + sx;
+                    for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+                        if (!wx[dx] || !wy[dy]) continue;
+                        size_t n = idx + (size_t)dy * (size_t)w + (size_t)dx;
+                        unsigned c[3];
+                        if (u32) {
+                            c[0] = u32[n] & 0xffu; c[1] = (u32[n] >> 8) & 0xffu;
+                            c[2] = (u32[n] >> 16) & 0xffu;
+                        } else {
+                            const uint8_t *p = xbr ? source + 4u * n : fb->palette + 3u * source[n];
+                            c[0] = p[0]; c[1] = p[1]; c[2] = p[2];
+                        }
+                        for (int k = 0; k < 3; ++k) rgb[k] += c[k] * wx[dx] * wy[dy];
+                    }
+                    for (int k = 0; k < 3; ++k) rgb[k] /= 65025u;
+                }
+            }
+            for (int k = 0; k < 3; ++k) out[k] = (uint8_t)(rgb[k] * mul / 255u);
+            out[3] = 255;
+        }
+    }
+}
+
+static int sdl_present_curved_sw(SDL_Renderer *ren, const game_fb *fb, SDL_Texture *frame_tex,
+                                    const SDL_Rect *dst, int out_w, int out_h, int panels_shown,
+                                    int scanlines, const realmrun_rect *dirty, int ndirty,
+                                    int dirty_full, int panel_dirty_mask, int owner_tag)
+{
+    if (owner_tag != 1) g_setup_prev_valid = 0;
+    SDL_Rect frame = panels_shown ? (SDL_Rect){0, 0, out_w, out_h} :
+                     (dst ? *dst : (SDL_Rect){0, 0, 0, 0});
+    if (frame.w <= 0 || frame.h <= 0 || !dst || dst->w <= 0 || dst->h <= 0 ||
+        !fb || !fb->pixels || !ren || (ndirty > 0 && !dirty)) {
+        return -1;
+    }
+    SDL_RendererInfo info;
+    if (SDL_GetRendererInfo(ren, &info) != 0) return -1;
+    int req_w = frame.w, req_h = frame.h;
+    if ((info.max_texture_width > 0 && req_w > info.max_texture_width) ||
+        (info.max_texture_height > 0 && req_h > info.max_texture_height)) {
+        double s = 1.0;
+        if (info.max_texture_width > 0) s = fmin(s, (double)info.max_texture_width / frame.w);
+        if (info.max_texture_height > 0) s = fmin(s, (double)info.max_texture_height / frame.h);
+        req_w = (int)floor(frame.w * s); req_h = (int)floor(frame.h * s);
+        if (req_w < 1) req_w = 1;
+        if (req_h < 1) req_h = 1;
+        if (info.max_texture_width > 0 && req_w > info.max_texture_width)
+            req_w = info.max_texture_width;
+        if (info.max_texture_height > 0 && req_h > info.max_texture_height)
+            req_h = info.max_texture_height;
+    }
+    int tex_w, tex_h;
+    rr_rect left = {0}, right = {0};
+    int scale;
+    if (panels_shown &&
+        (!g_panel_left.pixels || !g_panel_right.pixels ||
+         g_panel_left.w <= 0 || g_panel_left.h <= 0 || g_panel_right.w <= 0 || g_panel_right.h <= 0 ||
+         g_panel_left.w > 65535 || g_panel_left.h > 65535 ||
+         g_panel_right.w > 65535 || g_panel_right.h > 65535 ||
+         !sdl_side_panels_visible(out_w, out_h, dst, &left, &right, &scale) ||
+         left.w <= 0 || left.h <= 0 || right.w <= 0 || right.h <= 0)) {
+        return -1;
+    }
+    int xbr = frame_tex == g_xbr_output.texture && g_xbr_valid && g_xbr_output.pixels &&
+              g_xbr_output.w > 0 && g_xbr_output.h > 0;
+    const uint8_t *source = xbr ? (const uint8_t *)g_xbr_output.pixels : fb->pixels;
+    int src_w = xbr ? g_xbr_output.w : fb->w, src_h = xbr ? g_xbr_output.h : fb->h;
+    if (src_w <= 0 || src_h <= 0 || src_w > 65535 || src_h > 65535 ||
+        fb->w <= 0 || fb->h <= 0 || fb->w > 65535 || fb->h > 65535) {
+        return -1;
+    }
+    int nearest = realmrun_options_display_nearest(&g_active_options);
+    int pw[2] = {panels_shown ? g_panel_left.w : 0, panels_shown ? g_panel_right.w : 0};
+    int ph[2] = {panels_shown ? g_panel_left.h : 0, panels_shown ? g_panel_right.h : 0};
+    int layout_match = SW_RECT_EQ(frame, g_sw_tex_frame) && SW_RECT_EQ(*dst, g_sw_tex_dst) &&
+        SW_RECT_EQ(left, g_sw_tex_left) && SW_RECT_EQ(right, g_sw_tex_right) &&
+        src_w == g_sw_tex_src_w && src_h == g_sw_tex_src_h &&
+        pw[0] == g_sw_tex_pw[0] && pw[1] == g_sw_tex_pw[1] &&
+        ph[0] == g_sw_tex_ph[0] && ph[1] == g_sw_tex_ph[1] &&
+        panels_shown == g_sw_tex_panels && scanlines == g_sw_tex_scan &&
+        nearest == g_sw_tex_nearest && xbr == g_sw_tex_xbr;
+    SDL_Texture *candidate = NULL;
+    int candidate_upgrade = 0;
+    SDL_ScaleMode candidate_scale = SDL_ScaleModeNearest;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    Uint64 now = SDL_GetTicks64();
+#else
+    Uint32 now = SDL_GetTicks();
+#endif
+    int can_reuse = g_sw_curved_tex && g_sw_curved_ren == ren &&
+        g_sw_curved_req_w == req_w && g_sw_curved_req_h == req_h &&
+        g_sw_curved_w > 0 && g_sw_curved_h > 0;
+    if (can_reuse) {
+        int degraded = (g_sw_curved_w < req_w || g_sw_curved_h < req_h);
+        int retry_due = 0;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (degraded) retry_due = !g_sw_curved_retry_armed || now >= g_sw_curved_retry_at;
+#else
+        if (degraded) retry_due = !g_sw_curved_retry_armed ||
+                                  (int32_t)(now - g_sw_curved_retry_at) >= 0;
+#endif
+        if (degraded && retry_due) {
+            int try_w = req_w, try_h = req_h;
+            while (try_w > g_sw_curved_w || try_h > g_sw_curved_h) {
+                candidate = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32,
+                                              SDL_TEXTUREACCESS_STREAMING, try_w, try_h);
+                if (candidate || (try_w <= 320 && try_h <= 180)) break;
+                int next_w = try_w > 1 ? (try_w + 1) / 2 : 1;
+                int next_h = try_h > 1 ? (try_h + 1) / 2 : 1;
+                if ((next_w == try_w && next_h == try_h) ||
+                    (next_w <= g_sw_curved_w && next_h <= g_sw_curved_h)) break;
+                try_w = next_w; try_h = next_h;
+            }
+            candidate_upgrade = 1;
+            tex_w = try_w; tex_h = try_h;
+            goto prepare_candidate;
+        }
+reuse_texture:
+        tex_w = g_sw_curved_w; tex_h = g_sw_curved_h;
+        SDL_ScaleMode want_sw_scale = (tex_w != frame.w || tex_h != frame.h) ?
+                                      SDL_ScaleModeLinear : SDL_ScaleModeNearest;
+        if (g_sw_curved_scale_mode != want_sw_scale) {
+            SDL_ScaleMode applied = want_sw_scale;
+            if (SDL_SetTextureScaleMode(g_sw_curved_tex, applied) != 0) {
+                if (applied != SDL_ScaleModeLinear ||
+                    SDL_SetTextureScaleMode(g_sw_curved_tex, SDL_ScaleModeNearest) != 0)
+                    return -1;
+                applied = SDL_ScaleModeNearest;
+            }
+            g_sw_curved_scale_mode = applied;
+        }
+    } else {
+        if (g_sw_curved_fail_armed && g_sw_curved_fail_ren == ren &&
+            g_sw_curved_fail_w == req_w && g_sw_curved_fail_h == req_h) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            if (now < g_sw_curved_fail_at) return -1;
+#else
+            if ((int32_t)(now - g_sw_curved_fail_at) < 0) return -1;
+#endif
+            g_sw_curved_fail_armed = 0;
+        }
+        int try_w = req_w, try_h = req_h;
+        for (;;) {
+            candidate = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32,
+                                          SDL_TEXTUREACCESS_STREAMING, try_w, try_h);
+            if (candidate || (try_w <= 320 && try_h <= 180)) break;
+            int next_w = try_w > 1 ? (try_w + 1) / 2 : 1;
+            int next_h = try_h > 1 ? (try_h + 1) / 2 : 1;
+            if (next_w == try_w && next_h == try_h) break;
+            try_w = next_w; try_h = next_h;
+        }
+        tex_w = try_w; tex_h = try_h;
+prepare_candidate:
+        if (!candidate) goto candidate_failed;
+        candidate_scale = (tex_w != frame.w || tex_h != frame.h) ?
+                          SDL_ScaleModeLinear : SDL_ScaleModeNearest;
+        if (SDL_SetTextureScaleMode(candidate, candidate_scale) != 0) {
+            if (candidate_scale != SDL_ScaleModeLinear ||
+                SDL_SetTextureScaleMode(candidate, SDL_ScaleModeNearest) != 0)
+                goto candidate_failed;
+            candidate_scale = SDL_ScaleModeNearest;
+        }
+    }
+    int full = candidate || !g_sw_tex_valid || g_sw_tex_owner != owner_tag || dirty_full || !layout_match ||
+               memcmp(g_sw_tex_palette, fb->palette, 768) != 0;
+    SDL_Rect subs[34];
+    int nsubs = 0;
+    if (!full && ndirty > 32) full = 1;
+    if (!full) {
+      int count = ndirty + (panels_shown ? 2 : 0);
+      for (int i = 0; i < count; ++i) {
+        SDL_Rect sub;
+        if (i < ndirty) {
+            double pad = xbr ? (nearest ? 2.0 : 3.0) : (nearest ? 0.0 : 1.0);
+            double x0 = fmax(0.0, (double)dirty[i].x - pad);
+            double y0 = fmax(0.0, (double)dirty[i].y - pad);
+            double x1 = fmin((double)fb->w, (double)dirty[i].x + dirty[i].w + pad);
+            double y1 = fmin((double)fb->h, (double)dirty[i].y + dirty[i].h + pad);
+            if (dirty[i].w <= 0 || dirty[i].h <= 0 || x1 <= x0 || y1 <= y0) continue;
+            sub = sdl_sw_curved_bbox(&frame, tex_w, tex_h, dst->x + x0 * dst->w / fb->w,
+                                     dst->y + y0 * dst->h / fb->h,
+                                     dst->x + x1 * dst->w / fb->w,
+                                     dst->y + y1 * dst->h / fb->h);
+        } else {
+            int side = i - ndirty;
+            if (!(panel_dirty_mask & (1 << side))) continue;
+            /* Panel sampling extends to the frame edges outside the game destination. */
+            sub = sdl_sw_curved_bbox(&frame, tex_w, tex_h, side ? (double)dst->x + dst->w : frame.x,
+                                     frame.y, side ? (double)frame.x + frame.w : dst->x,
+                                     (double)frame.y + frame.h);
+        }
+        if (sub.w <= 0 || sub.h <= 0) continue;
+        subs[nsubs++] = sub;
+      }
+      int merged;
+      do {
+        merged = 0;
+        for (int i = 0; i < nsubs && !merged; ++i) {
+            for (int j = i + 1; j < nsubs; ++j) {
+                int ax0 = subs[i].x, ay0 = subs[i].y;
+                int ax1 = ax0 + subs[i].w, ay1 = ay0 + subs[i].h;
+                int bx0 = subs[j].x, by0 = subs[j].y;
+                int bx1 = bx0 + subs[j].w, by1 = by0 + subs[j].h;
+                if (ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1) {
+                    int x0 = ax0 < bx0 ? ax0 : bx0, y0 = ay0 < by0 ? ay0 : by0;
+                    int x1 = ax1 > bx1 ? ax1 : bx1, y1 = ay1 > by1 ? ay1 : by1;
+                    subs[i] = (SDL_Rect){x0, y0, x1 - x0, y1 - y0};
+                    subs[j] = subs[--nsubs];
+                    merged = 1;
+                    break;
+                }
+            }
+        }
+      } while (merged);
+      int64_t dirty_area = 0;
+      for (int i = 0; i < nsubs; ++i)
+        dirty_area += (int64_t)subs[i].w * (int64_t)subs[i].h;
+      if (dirty_area * 2 >= (int64_t)tex_w * (int64_t)tex_h) full = 1;
+    }
+    if (full) {
+        subs[0] = (SDL_Rect){0, 0, tex_w, tex_h};
+        nsubs = 1;
+    }
+    for (int i = 0; i < nsubs; ++i) {
+        void *locked; int pitch;
+        if (SDL_LockTexture(candidate ? candidate : g_sw_curved_tex, full ? NULL : &subs[i], &locked, &pitch) != 0) {
+            if (candidate) goto candidate_failed;
+            g_sw_tex_valid = 0;
+            g_sw_tex_owner = 0;
+            return -1;
+        }
+        sdl_sw_curved_fill_subrect(locked, pitch, &subs[i], &frame, tex_w, tex_h, dst, left, right,
+                                   pw[0], pw[1], ph[0], ph[1], panels_shown, scanlines,
+                                   nearest, xbr, source, src_w, src_h, fb);
+        SDL_UnlockTexture(candidate ? candidate : g_sw_curved_tex);
+    }
+    if (SDL_RenderCopy(ren, candidate ? candidate : g_sw_curved_tex, NULL, &frame) != 0) {
+        if (candidate) goto candidate_failed;
+        g_sw_tex_valid = 0;
+        g_sw_tex_owner = 0;
+        return -1;
+    }
+    if (candidate) {
+        sdl_sw_curved_free();
+        g_sw_curved_tex = candidate;
+        g_sw_curved_ren = ren; g_sw_curved_w = tex_w; g_sw_curved_h = tex_h;
+        g_sw_curved_req_w = req_w; g_sw_curved_req_h = req_h;
+        g_sw_curved_scale_mode = candidate_scale;
+        g_sw_curved_retry_armed = (tex_w < req_w || tex_h < req_h) ? 1 : 0;
+        g_sw_curved_retry_at = g_sw_curved_retry_armed ? now + 5000u : 0;
+    }
+    if (full) {
+        g_sw_tex_frame = frame; g_sw_tex_dst = *dst; g_sw_tex_left = left; g_sw_tex_right = right;
+        g_sw_tex_src_w = src_w; g_sw_tex_src_h = src_h;
+        memcpy(g_sw_tex_pw, pw, sizeof pw); memcpy(g_sw_tex_ph, ph, sizeof ph);
+        g_sw_tex_panels = panels_shown; g_sw_tex_scan = scanlines;
+        g_sw_tex_nearest = nearest; g_sw_tex_xbr = xbr;
+        memcpy(g_sw_tex_palette, fb->palette, 768); g_sw_tex_valid = 1;
+        g_sw_tex_owner = owner_tag;
+    }
+    g_curved_presented = 1; g_curved_sw = 1;
+    g_curved_sw_w = tex_w; g_curved_sw_h = tex_h;
+    g_curved_sw_scale = g_sw_curved_scale_mode;
+    g_curved_out_w = out_w; g_curved_out_h = out_h;
+    g_curved_full_screen = panels_shown ? 1 : 0;
+    g_curved_frame = frame; g_curved_dst = *dst;
+    return 0;
+candidate_failed:
+    if (candidate) SDL_DestroyTexture(candidate);
+    candidate = NULL;
+    if (candidate_upgrade) {
+        g_sw_curved_retry_armed = 1;
+        g_sw_curved_retry_at = now + 5000u;
+        goto reuse_texture;
+    }
+    g_sw_curved_fail_armed = 1; g_sw_curved_fail_ren = ren;
+    g_sw_curved_fail_w = req_w; g_sw_curved_fail_h = req_h;
+    g_sw_curved_fail_at = now + 1000u;
+    return -1;
+}
+
+#undef SW_RECT_EQ
+
+static int sdl_copy_frame(SDL_Renderer *ren, SDL_Texture *tex, const game_fb *fb, const SDL_Rect *dst,
+                          int out_w, int out_h, const realmrun_rect *dirty, int ndirty, int dirty_full,
+                          int owner_tag, int allow_curved)
 {
     static int curved_fallback_noted;
     g_curved_presented = 0;
+    g_curved_sw = 0;
+    g_curved_sw_w = g_curved_sw_h = 0;
+    g_curved_sw_scale = SDL_ScaleModeNearest;
+    g_curved_out_w = g_curved_out_h = 0;
+    g_curved_full_screen = 0;
+    g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+    g_curved_dst = (SDL_Rect){0, 0, 0, 0};
     if (realmrun_options_display_curved(&g_active_options)) {
+        if (allow_curved && g_rotation == REALMRUN_ROT_0) {
+            if (!sdl_renderer_is_software(ren) && !sdl_curved_geom_in_cooldown(ren, 0)) {
 #if SDL_VERSION_ATLEAST(2, 0, 18)
-        if (g_rotation == REALMRUN_ROT_0 && sdl_copy_curved(ren, tex, dst) == 0) {
-            g_curved_presented = 1;
-            return 0;
-        }
+                if (sdl_copy_curved(ren, tex, dst) == 0) {
+                    g_sw_tex_valid = 0;
+                    g_sw_tex_owner = 0;
+                    g_curved_presented = 1;
+                    g_curved_sw = 0;
+                    g_curved_sw_w = g_curved_sw_h = 0;
+                    g_curved_sw_scale = SDL_ScaleModeNearest;
+                    g_curved_out_w = out_w;
+                    g_curved_out_h = out_h;
+                    g_curved_full_screen = 0;
+                    g_curved_frame = *dst;
+                    g_curved_dst = *dst;
+                    return 0;
+                }
 #endif
+            }
+            if (sdl_present_curved_sw(ren, fb, tex, dst, out_w, out_h, 0,
+                                      g_active_options.crt_scanlines, dirty, ndirty, dirty_full,
+                                      0, owner_tag) == 0)
+                return 0;
+        }
+        g_sw_tex_valid = 0;
+        g_sw_tex_owner = 0;
         if (!curved_fallback_noted) {
             fputs("realmrun: curved CRT unavailable (rotation/renderer), using flat CRT\n", stderr);
             curved_fallback_noted = 1;
         }
     }
+    g_sw_tex_valid = 0;
+    g_sw_tex_owner = 0;
     if (g_rotation == REALMRUN_ROT_0)
         return SDL_RenderCopy(ren, tex, NULL, dst);
 
@@ -427,6 +1400,111 @@ static int sdl_copy_frame(SDL_Renderer *ren, SDL_Texture *tex, const SDL_Rect *d
 static int sdl_output_to_game(int fb_w, int fb_h, int out_w, int out_h,
                               int x, int y, int *gx, int *gy)
 {
+    if (g_rotation == REALMRUN_ROT_0 && g_curved_presented && fb_w > 0 && fb_h > 0 &&
+        out_w > 0 && out_h > 0 && g_curved_out_w > 0 && g_curved_out_h > 0 &&
+        g_curved_frame.w > 0 && g_curved_frame.h > 0 &&
+        g_curved_dst.w > 0 && g_curved_dst.h > 0) {
+        SDL_Rect frame = g_curved_frame;
+        SDL_Rect dst = g_curved_dst;
+        rr_rect frame_rr = {frame.x, frame.y, frame.w, frame.h};
+        const rr_rect *split_ptr = g_curved_full_screen ? &(rr_rect){dst.x, dst.y, dst.w, dst.h} : NULL;
+        float u = 0.0f, v = 0.0f;
+        int in_out = x >= 0 && x < out_w && y >= 0 && y < out_h;
+        int px = x < 0 ? -1 : x >= out_w ? g_curved_out_w :
+                 (out_w == g_curved_out_w) ? x : (int)((int64_t)x * g_curved_out_w / out_w);
+        int py = y < 0 ? -1 : y >= out_h ? g_curved_out_h :
+                 (out_h == g_curved_out_h) ? y : (int)((int64_t)y * g_curved_out_h / out_h);
+        if (g_curved_sw) {
+            if (g_curved_sw_scale == SDL_ScaleModeLinear && g_curved_sw_w > 0 && g_curved_sw_h > 0 &&
+                (g_curved_sw_w < frame.w || g_curved_sw_h < frame.h)) {
+                double fx = 0.0, fy = 0.0;
+                int hit = 0;
+                sdl_sw_inv_init();
+                int lx = px - frame.x, ly = py - frame.y;
+                int in_bounds = in_out && lx >= 0 && lx < frame.w && ly >= 0 && ly < frame.h;
+                double fx_t = ((double)lx + 0.5) * (double)g_curved_sw_w / (double)frame.w - 0.5;
+                double fy_t = ((double)ly + 0.5) * (double)g_curved_sw_h / (double)frame.h - 0.5;
+                int tx0 = (int)floor(fx_t); double fwx = fx_t - tx0;
+                if (tx0 < 0) { tx0 = 0; fwx = 0.0; }
+                else if (tx0 >= g_curved_sw_w - 1) { tx0 = g_curved_sw_w - 1; fwx = 0.0; }
+                int tx[2] = {tx0, (tx0 + 1 < g_curved_sw_w) ? tx0 + 1 : tx0};
+                double wx[2] = {1.0 - fwx, fwx};
+                int ty0 = (int)floor(fy_t); double fwy = fy_t - ty0;
+                if (ty0 < 0) { ty0 = 0; fwy = 0.0; }
+                else if (ty0 >= g_curved_sw_h - 1) { ty0 = g_curved_sw_h - 1; fwy = 0.0; }
+                int ty[2] = {ty0, (ty0 + 1 < g_curved_sw_h) ? ty0 + 1 : ty0};
+                double wy[2] = {1.0 - fwy, fwy};
+                SDL_Rect tex_rect = {0, 0, g_curved_sw_w, g_curved_sw_h};
+                double scale_x = 64.0 / (double)g_curved_sw_w, scale_y = 64.0 / (double)g_curved_sw_h;
+                double w_game = 0.0, game_fx = 0.0, game_fy = 0.0;
+                int all_game = 1;
+                for (int iy = 0; iy < 2; ++iy) {
+                    if (wy[iy] <= 0.0) continue;
+                    int row_i; double fy_w;
+                    sdl_sw_inv_eval_row(ty[iy], scale_y, &row_i, &fy_w);
+                    for (int ix = 0; ix < 2; ++ix) {
+                        double w = wx[ix] * wy[iy];
+                        if (w <= 0.0) continue;
+                        double uk = 0.0, vk = 0.0;
+                        int in_tex = sdl_sw_inv_sample(tx[ix], ty[iy], &tex_rect, scale_x, row_i, fy_w, &uk, &vk);
+                        double fx_k = 0.5 * (uk + 1.0) * frame.w + frame.x;
+                        double fy_k = 0.5 * (vk + 1.0) * frame.h + frame.y;
+                        int is_game = in_tex && fx_k >= (double)dst.x && fx_k < (double)dst.x + dst.w &&
+                                      fy_k >= (double)dst.y && fy_k < (double)dst.y + dst.h;
+                        if (is_game) {
+                            w_game += w; game_fx += w * fx_k; game_fy += w * fy_k;
+                        } else {
+                            all_game = 0;
+                        }
+                    }
+                }
+                if (all_game || w_game < 0.5) {
+                    double ud, vd;
+                    sdl_sw_unproject_lut(px, py, &frame, g_curved_sw_w, g_curved_sw_h, 0, &ud, &vd);
+                    fx = 0.5 * (ud + 1.0) * frame.w + frame.x;
+                    fy = 0.5 * (vd + 1.0) * frame.h + frame.y;
+                    hit = all_game ? in_bounds : 0;
+                } else {
+                    fx = game_fx / w_game; fy = game_fy / w_game;
+                    hit = in_bounds;
+                }
+                double tx_d = (fx - dst.x) * (1.0 / dst.w);
+                double ty_d = (fy - dst.y) * (1.0 / dst.h);
+                double game_x = tx_d * fb_w;
+                double game_y = ty_d * fb_h;
+                *gx = game_x < 0.0 ? 0 : game_x >= fb_w - 1 ? fb_w - 1 : (int)game_x;
+                *gy = game_y < 0.0 ? 0 : game_y >= fb_h - 1 ? fb_h - 1 : (int)game_y;
+                return hit;
+            }
+            double ud, vd;
+            int in_frame = sdl_sw_unproject_lut(px, py, &frame, g_curved_sw_w, g_curved_sw_h, g_curved_sw_scale == SDL_ScaleModeNearest, &ud, &vd);
+            double fx = 0.5 * (ud + 1.0) * frame.w + frame.x;
+            double fy = 0.5 * (vd + 1.0) * frame.h + frame.y;
+            double tx_d = (fx - dst.x) * (1.0 / dst.w);
+            double ty_d = (fy - dst.y) * (1.0 / dst.h);
+            double game_x = tx_d * fb_w;
+            double game_y = ty_d * fb_h;
+            *gx = game_x < 0.0 ? 0 : game_x >= fb_w - 1 ? fb_w - 1 : (int)game_x;
+            *gy = game_y < 0.0 ? 0 : game_y >= fb_h - 1 ? fb_h - 1 : (int)game_y;
+            return in_out && in_frame && tx_d >= 0.0 && tx_d < 1.0 && ty_d >= 0.0 && ty_d < 1.0;
+        }
+        int in_frame = sdl_curved_mesh_prepare(&frame_rr, split_ptr) &&
+                       rr_curved_unproject_mesh(&g_curved_mesh, px, py, &u, &v);
+        double u_lo = g_curved_full_screen ? g_curved_mesh.u[g_curved_mesh.split_c0] : -1.0f;
+        double u_hi = g_curved_full_screen ? g_curved_mesh.u[g_curved_mesh.split_c1] : 1.0f;
+        double v_lo = g_curved_full_screen ? g_curved_mesh.v[g_curved_mesh.split_r0] : -1.0f;
+        double v_hi = g_curved_full_screen ? g_curved_mesh.v[g_curved_mesh.split_r1] : 1.0f;
+        double u_span = u_hi - u_lo, v_span = v_hi - v_lo;
+        if (u_span <= 0.0f || v_span <= 0.0f) { *gx = *gy = 0; return 0; }
+        float tx = (float)((u - u_lo) / u_span);
+        float ty = (float)((v - v_lo) / v_span);
+        float game_x = tx * fb_w;
+        float game_y = ty * fb_h;
+        *gx = game_x < 0.0f ? 0 : game_x >= fb_w - 1 ? fb_w - 1 : (int)game_x;
+        *gy = game_y < 0.0f ? 0 : game_y >= fb_h - 1 ? fb_h - 1 : (int)game_y;
+        return in_out && in_frame && tx >= 0.0f && tx < 1.0f && ty >= 0.0f && ty < 1.0f;
+    }
+
     SDL_Rect dst;
     sdl_compute_present_dst(fb_w, fb_h, out_w, out_h, g_active_options.scale_mode, &dst);
     if (dst.w <= 0 || dst.h <= 0) {
@@ -456,52 +1534,87 @@ static int sdl_output_to_game(int fb_w, int fb_h, int out_w, int out_h,
     x -= dst.x;
     y -= dst.y;
     int inside = x >= 0 && x < dst.w && y >= 0 && y < dst.h;
-    if (g_curved_presented) {
-        float px = x < 0 ? -1.0f : x >= dst.w ? 1.0f : 2.0f * (x + 0.5f) / dst.w - 1.0f;
-        float py = y < 0 ? -1.0f : y >= dst.h ? 1.0f : 2.0f * (y + 0.5f) / dst.h - 1.0f;
-        float u = px, v = py;
-        for (int i = 0; i < 8; i++) {
-            u = px / (1.0f - k_curvature * v * v);
-            v = py / (1.0f - k_curvature * u * u);
-        }
-        *gx = u < -1.0f ? 0 : u >= 1.0f ? fb_w - 1 : (int)((u + 1.0f) * 0.5f * fb_w);
-        *gy = v < -1.0f ? 0 : v >= 1.0f ? fb_h - 1 : (int)((v + 1.0f) * 0.5f * fb_h);
-        return inside && u >= -1.0f && u < 1.0f && v >= -1.0f && v < 1.0f;
-    }
     *gx = x < 0 ? 0 : x >= dst.w ? fb_w - 1 : (int)((int64_t)x * fb_w / dst.w);
     *gy = y < 0 ? 0 : y >= dst.h ? fb_h - 1 : (int)((int64_t)y * fb_h / dst.h);
     return inside;
 }
 
-static void sdl_draw_crt_scanlines(SDL_Renderer *ren, const SDL_Rect *dst, int enabled)
+static void sdl_draw_scanline_lines(SDL_Renderer *ren, const SDL_Rect *dst)
 {
+    if (!dst || dst->w <= 0 || dst->h <= 0) return;
     SDL_BlendMode blend;
-    if (!enabled || dst->w <= 0 || dst->h <= 0 ||
-        SDL_GetRenderDrawBlendMode(ren, &blend) != 0 ||
-        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND) != 0)
-        return;
+    if (SDL_GetRenderDrawBlendMode(ren, &blend) != 0 ||
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND) != 0) return;
     int step = dst->h / 240;
     if (step < 2) step = 2;
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 44);
-    for (int y = dst->y + 1; y < dst->y + dst->h; y += step) {
-        int inset = 0;
-        if (g_curved_presented) {
-            float v = 2.0f * (y - dst->y) / dst->h - 1.0f;
-            inset = (int)ceilf(0.5f * dst->w * k_curvature * v * v);
-            float edge = 1.0f - fabsf(v);
-            if (edge < k_curvature) {
-                /* On the top and bottom edges, the mesh also scales u by 1 - k. */
-                float half_width = (1.0f - k_curvature) * sqrtf(edge / k_curvature);
-                int edge_inset = (int)ceilf(0.5f * dst->w * (1.0f - half_width));
-                if (edge_inset > inset) inset = edge_inset;
-            }
+    for (int y = dst->y + 1; y < dst->y + dst->h; y += step)
+        SDL_RenderDrawLine(ren, dst->x, y, dst->x + dst->w - 1, y);
+    SDL_SetRenderDrawBlendMode(ren, blend);
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+static float sdl_curved_lerp(float a, float b, float t)
+{
+    return a + t * (b - a);
+}
+
+static void sdl_draw_curved_scanline_lines(SDL_Renderer *ren, const rr_curved_mesh *mesh)
+{
+    if (!mesh || mesh->frame.w <= 0 || mesh->frame.h <= 0 || mesh->cols <= 0 || mesh->rows <= 0 ||
+        mesh->cols > RR_CRT_MESH_MAX_COLS || mesh->rows > RR_CRT_MESH_MAX_ROWS) return;
+    SDL_BlendMode blend;
+    if (SDL_GetRenderDrawBlendMode(ren, &blend) != 0 ||
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND) != 0) return;
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 44);
+    int step = mesh->frame.h / 240;
+    if (step < 2) step = 2;
+    int r = 0;
+    for (int y_px = 1; y_px < mesh->frame.h; y_px += step) {
+        float v = 2.0f * ((float)y_px + 0.5f) / (float)mesh->frame.h - 1.0f;
+        v = fmaxf(-1.0f, fminf(1.0f, v));
+        while (r + 1 < mesh->rows && mesh->v[r + 1] < (double)v) ++r;
+        double dv = mesh->v[r + 1] - mesh->v[r];
+        double t = dv > 0.0 ? ((double)v - mesh->v[r]) / dv : 0.0;
+        t = fmax(0.0, fmin(1.0, t));
+        SDL_FPoint pts[2 * RR_CRT_MESH_MAX_COLS + 1];
+        /* Odd points follow the p01-to-p10 diagonal shared by the two cell triangles. */
+        for (int c = 0; c < mesh->cols; ++c) {
+            pts[2 * c].x = (float)mesh->frame.x + sdl_curved_lerp(mesh->x[r][c], mesh->x[r + 1][c], (float)t);
+            pts[2 * c].y = (float)mesh->frame.y + sdl_curved_lerp(mesh->y[r][c], mesh->y[r + 1][c], (float)t);
+            pts[2 * c + 1].x = (float)mesh->frame.x + sdl_curved_lerp(mesh->x[r][c + 1], mesh->x[r + 1][c], (float)t);
+            pts[2 * c + 1].y = (float)mesh->frame.y + sdl_curved_lerp(mesh->y[r][c + 1], mesh->y[r + 1][c], (float)t);
         }
-        int left = dst->x + inset;
-        int right = dst->x + dst->w - 1 - inset;
-        if (left <= right)
-            SDL_RenderDrawLine(ren, left, y, right, y);
+        pts[2 * mesh->cols].x = (float)mesh->frame.x + sdl_curved_lerp(mesh->x[r][mesh->cols], mesh->x[r + 1][mesh->cols], (float)t);
+        pts[2 * mesh->cols].y = (float)mesh->frame.y + sdl_curved_lerp(mesh->y[r][mesh->cols], mesh->y[r + 1][mesh->cols], (float)t);
+        SDL_RenderDrawLinesF(ren, pts, 2 * mesh->cols + 1);
     }
     SDL_SetRenderDrawBlendMode(ren, blend);
+}
+
+static void sdl_draw_curved_crt_scanlines(SDL_Renderer *ren, int enabled)
+{
+    if (!enabled || !g_curved_presented || !g_curved_mesh_valid) return;
+    if (!sdl_curved_geom_in_cooldown(ren, 1)) {
+        SDL_Texture *scan = sdl_crt_scan_texture(ren, g_curved_frame.h);
+        if (scan && sdl_render_curved_slice(ren, scan, &g_curved_mesh, 0, g_curved_mesh.cols,
+                                            0, g_curved_mesh.rows, 1, 1) == 0) return;
+    }
+    sdl_draw_curved_scanline_lines(ren, &g_curved_mesh);
+}
+#endif
+
+static void sdl_draw_crt_scanlines(SDL_Renderer *ren, const SDL_Rect *dst, int enabled)
+{
+    if (!enabled || !dst || dst->w <= 0 || dst->h <= 0) return;
+    if (g_curved_presented && g_curved_sw) return;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (g_curved_presented && g_curved_mesh_valid) {
+        sdl_draw_curved_crt_scanlines(ren, 1);
+        return;
+    }
+#endif
+    sdl_draw_scanline_lines(ren, dst);
 }
 
 static SDL_Texture *g_present_tex;
@@ -537,12 +1650,30 @@ static void sdl_reset_framebuffer_texture(sdl_surface *s)
 static void sdl_apply_display_filter(void)
 {
     g_applied_display_mode = g_active_options.display_mode;
+    if (!realmrun_options_display_curved(&g_active_options)) {
+        sdl_sw_curved_free();
+        if (g_crt_scan_tex) SDL_DestroyTexture(g_crt_scan_tex);
+        g_crt_scan_tex = NULL;
+        g_crt_scan_ren = NULL;
+        g_crt_scan_h = g_crt_scan_fail_h = 0;
+        g_crt_scan_fail_ren = NULL;
+        memset(g_curved_geom_cd, 0, sizeof g_curved_geom_cd);
+        g_crt_scan_retry_armed = 0;
+        g_crt_scan_retry_ren = NULL;
+        g_crt_scan_retry_h = 0;
+    }
     if (!realmrun_options_display_xbr(&g_active_options)) {
         sdl_pixel_texture_free(&g_xbr_output);
         free(g_xbr_source);
         g_xbr_source = NULL;
         g_xbr_source_capacity = 0;
         g_xbr_valid = 0;
+        g_xbr_owner = 0;
+        g_xbr_palette_valid = 0;
+    }
+    if (!realmrun_options_display_curved(&g_active_options) &&
+        !realmrun_options_display_xbr(&g_active_options)) {
+        sdl_setup_prev_free();
     }
     if (g_present_tex) {
         SDL_SetTextureScaleMode(g_present_tex,
@@ -582,19 +1713,20 @@ static int sdl_is_fullscreen_key(SDL_Keycode k, Uint16 mod)
     return k == SDLK_F11 || ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && (mod & KMOD_ALT));
 }
 
-static void sdl_draw_setup_panels(SDL_Renderer *ren, int out_w, int out_h, const SDL_Rect *dst)
+static int sdl_draw_setup_panels_ex(SDL_Renderer *ren, int out_w, int out_h, const SDL_Rect *dst,
+                                     const rr_curved_mesh *curved_mesh, int present_panels, int *out_dirty_mask)
 {
+    if (out_dirty_mask) *out_dirty_mask = 0;
     rr_rect left, right;
     int scale;
-    if (g_rotation != REALMRUN_ROT_0 || !g_active_options.side_panels ||
-        (int64_t)out_w * 3 <= (int64_t)out_h * 4 ||
-        !rr_sidepanel_layout(out_w, out_h, dst->x, dst->y, dst->w, dst->h,
-                             &left, &right, &scale))
-        return;
+    if (!sdl_side_panels_visible(out_w, out_h, dst, &left, &right, &scale))
+        return 0;
 
     const char *display_name = realmrun_display_mode_name(g_active_options.display_mode);
+    SDL_ScaleMode want_scale = curved_mesh ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
     sdl_pixel_texture *panels[] = {&g_panel_left, &g_panel_right};
     const rr_rect rects[] = {left, right};
+    int drawn = 0;
     for (int i = 0; i < 2; ++i) {
         sdl_pixel_texture *panel = panels[i];
         rr_rect r = rects[i];
@@ -604,24 +1736,114 @@ static void sdl_draw_setup_panels(SDL_Renderer *ren, int out_w, int out_h, const
                          g_setup_panel_mode[i] != (int)g_active_options.display_mode;
         if (need_regen) {
             g_setup_panel_ready[i] = g_game_panel_ready[i] = 0;
-            if (!sdl_pixel_texture_prepare(panel, ren, pw, ph,
-                                           SDL_PIXELFORMAT_ABGR8888, SDL_ScaleModeNearest))
+            if (!sdl_pixel_texture_prepare_ex(panel, ren, pw, ph,
+                                              SDL_PIXELFORMAT_ABGR8888, want_scale, 0)) {
+                if (curved_mesh || !present_panels) return -1;
                 continue;
-            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.7.1");
-            if (SDL_UpdateTexture(panel->texture, NULL, panel->pixels, pw * 4) != 0)
-                continue;
+            }
+            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.7.2");
+            panel->tex_dirty = 1;
+            if (out_dirty_mask) *out_dirty_mask |= (1 << i);
             g_setup_panel_ready[i] = 1;
             g_setup_panel_mode[i] = (int)g_active_options.display_mode;
         }
-        SDL_Rect dest = {r.x, r.y, r.w, r.h};
-        SDL_RenderCopy(ren, panel->texture, NULL, &dest);
+        if (!present_panels) continue;
+        if (!sdl_pixel_texture_prepare_ex(panel, ren, pw, ph,
+                                          SDL_PIXELFORMAT_ABGR8888, want_scale, 1)) {
+            if (curved_mesh) return -1;
+            continue;
+        }
+        if (panel->tex_dirty) {
+            if (SDL_UpdateTexture(panel->texture, NULL, panel->pixels, pw * 4) != 0) {
+                if (curved_mesh) return -1;
+                continue;
+            }
+            panel->tex_dirty = 0;
+        }
+        if (panel->scale_mode != want_scale) {
+            if (SDL_SetTextureScaleMode(panel->texture, want_scale) != 0) {
+                if (want_scale == SDL_ScaleModeLinear &&
+                    SDL_SetTextureScaleMode(panel->texture, SDL_ScaleModeNearest) == 0)
+                    panel->scale_mode = SDL_ScaleModeNearest;
+                else {
+                    if (curved_mesh) return -1;
+                    continue;
+                }
+            } else {
+                panel->scale_mode = want_scale;
+            }
+        }
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (curved_mesh) {
+            int c0 = i == 0 ? 0 : curved_mesh->split_c1;
+            int c1 = i == 0 ? curved_mesh->split_c0 : curved_mesh->cols;
+            if (sdl_render_curved_slice(ren, panel->texture, curved_mesh, c0, c1, 0, curved_mesh->rows, 0, 2) != 0)
+                return -1;
+        } else
+#else
+        (void)curved_mesh;
+#endif
+        {
+            SDL_Rect dest = {r.x, r.y, r.w, r.h};
+            if (SDL_RenderCopy(ren, panel->texture, NULL, &dest) == 0) drawn++;
+        }
     }
+    if (present_panels && !curved_mesh && drawn == 0) return -1;
+    return 0;
+}
+
+static int sdl_draw_setup_panels(SDL_Renderer *ren, int out_w, int out_h, const SDL_Rect *dst,
+                                  const rr_curved_mesh *curved_mesh)
+{
+    return sdl_draw_setup_panels_ex(ren, out_w, out_h, dst, curved_mesh, 1, NULL);
 }
 
 static void setup_present_ex(sdl_surface *s, int show_panels)
 {
     realmrun_rect whole = { 0, 0, s->fb->w, s->fb->h };
     if (upload_rect(s->tex, s->fb, whole, s->scratch) == 0) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        int need_sw_curved = realmrun_options_display_curved(&g_active_options) &&
+            g_rotation == REALMRUN_ROT_0 &&
+            (sdl_renderer_is_software(s->ren) || g_curved_sw || sdl_curved_geom_in_cooldown(s->ren, 0) ||
+             (show_panels && sdl_curved_geom_in_cooldown(s->ren, 2)));
+#else
+        int need_sw_curved = realmrun_options_display_curved(&g_active_options) &&
+            g_rotation == REALMRUN_ROT_0;
+#endif
+        int need_setup_snap = need_sw_curved || realmrun_options_display_xbr(&g_active_options);
+        int fb_unchanged = 0;
+        if (!realmrun_options_display_curved(&g_active_options) || g_rotation != REALMRUN_ROT_0) {
+            g_sw_tex_valid = 0;
+            g_sw_tex_owner = 0;
+        }
+        if (need_setup_snap) {
+            size_t fb_bytes = (size_t)s->fb->w * (size_t)s->fb->h;
+            fb_unchanged = g_setup_prev_valid && g_setup_prev_ren == s->ren &&
+                g_setup_prev_w == s->fb->w && g_setup_prev_h == s->fb->h &&
+                memcmp(g_setup_prev_px, s->fb->pixels, fb_bytes) == 0;
+            if (!fb_unchanged && s->fb->w > 0 && s->fb->h > 0) {
+                if (g_setup_prev_cap < fb_bytes) {
+                    uint8_t *prev = realloc(g_setup_prev_px, fb_bytes);
+                    if (prev) {
+                        g_setup_prev_px = prev;
+                        g_setup_prev_cap = fb_bytes;
+                    }
+                }
+                g_setup_prev_valid = 0;
+                if (g_setup_prev_cap >= fb_bytes) {
+                    memcpy(g_setup_prev_px, s->fb->pixels, fb_bytes);
+                    g_setup_prev_ren = s->ren;
+                    g_setup_prev_w = s->fb->w;
+                    g_setup_prev_h = s->fb->h;
+                    g_setup_prev_valid = 1;
+                }
+            }
+        } else {
+            sdl_setup_prev_free();
+        }
+        int sw_dirty_full = !(fb_unchanged && g_sw_tex_owner == 1);
+        int xbr_dirty_full = !fb_unchanged;
         int out_w = 0, out_h = 0;
         if (SDL_GetRendererOutputSize(s->ren, &out_w, &out_h) != 0)
             SDL_GetWindowSize(s->win, &out_w, &out_h);
@@ -630,13 +1852,79 @@ static void setup_present_ex(sdl_surface *s, int show_panels)
         SDL_Rect dst;
         sdl_compute_present_dst(s->fb->w, s->fb->h, out_w, out_h,
                                 g_active_options.scale_mode, &dst);
+        int panels_shown = show_panels && sdl_side_panels_visible(out_w, out_h, &dst, NULL, NULL, NULL);
+        SDL_Texture *frame_tex = sdl_frame_texture(s->ren, s->tex, s->fb, NULL, 0, xbr_dirty_full, 1);
         SDL_SetRenderDrawColor(s->ren, 0, 0, 0, 255);
-        SDL_RenderClear(s->ren);
-        sdl_copy_frame(s->ren, sdl_frame_texture(s->ren, s->tex, s->fb, 1), &dst);
-        sdl_draw_crt_scanlines(s->ren, &dst, g_active_options.crt_scanlines);
-        if (show_panels)
-            sdl_draw_setup_panels(s->ren, out_w, out_h, &dst);
+        int clear_rc = SDL_RenderClear(s->ren);
+        int full_curved = 0, copy_rc = -1;
+        /* Full-width curvature requires visible panels; otherwise pillarboxes are black
+         * and sdl_copy_frame curves the standalone viewport as a 4:3 tube. */
+        if (clear_rc == 0 && panels_shown && realmrun_options_display_curved(&g_active_options) &&
+            g_rotation == REALMRUN_ROT_0) {
+            int gpu_panel_dirty = 0;
+            if (!sdl_renderer_is_software(s->ren) && !sdl_curved_geom_in_cooldown(s->ren, 0) &&
+                !sdl_curved_geom_in_cooldown(s->ren, 2)) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+                copy_rc = sdl_copy_frame_curved_full(s->ren, frame_tex, &dst, out_w, out_h);
+                if (copy_rc == 0 && sdl_draw_setup_panels_ex(s->ren, out_w, out_h, &dst, &g_curved_mesh, 1, &gpu_panel_dirty) == 0) {
+                    sdl_curved_geom_set_cooldown(s->ren, 2, 0);
+                    full_curved = 1;
+                    g_sw_tex_valid = 0;
+                    g_sw_tex_owner = 0;
+                    sdl_draw_curved_crt_scanlines(s->ren, g_active_options.crt_scanlines);
+                } else {
+                    sdl_curved_geom_set_cooldown(s->ren, 2, 1);
+                    g_curved_presented = 0;
+                    g_curved_sw = 0;
+                    g_curved_sw_w = g_curved_sw_h = 0;
+                    g_curved_sw_scale = SDL_ScaleModeNearest;
+                    g_curved_out_w = g_curved_out_h = 0;
+                    g_curved_full_screen = 0;
+                    g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+                    g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+                    SDL_SetRenderDrawColor(s->ren, 0, 0, 0, 255);
+                    clear_rc = SDL_RenderClear(s->ren);
+                }
+#endif
+            }
+            if (!full_curved) {
+                int sw_panel_dirty = 0;
+                if (sdl_draw_setup_panels_ex(s->ren, out_w, out_h, &dst, NULL, 0, &sw_panel_dirty) == 0 &&
+                    sdl_present_curved_sw(s->ren, s->fb, frame_tex, &dst, out_w, out_h, 1,
+                                          g_active_options.crt_scanlines, NULL, 0, sw_dirty_full,
+                                          gpu_panel_dirty | sw_panel_dirty, 1) == 0) {
+                    copy_rc = 0;
+                    full_curved = 1;
+                }
+            }
+            if (!full_curved) {
+                g_curved_presented = 0;
+                g_curved_sw = 0;
+                g_curved_sw_w = g_curved_sw_h = 0;
+                g_curved_sw_scale = SDL_ScaleModeNearest;
+                g_curved_out_w = g_curved_out_h = 0;
+                g_curved_full_screen = 0;
+                g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+                g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+                SDL_SetRenderDrawColor(s->ren, 0, 0, 0, 255);
+                clear_rc = SDL_RenderClear(s->ren);
+            }
+        }
+        if (!full_curved) {
+            /* GPU and stepped-down SW curvature (<= 320x180) failed; clean flat panels keep CRT flat for seamless, visible panels. */
+            int panels_drawn = panels_shown &&
+                sdl_draw_setup_panels(s->ren, out_w, out_h, &dst, NULL) == 0;
+            copy_rc = sdl_copy_frame(s->ren, frame_tex, s->fb, &dst, out_w, out_h, NULL, 0,
+                                     sw_dirty_full, 1, !panels_drawn);
+            sdl_draw_crt_scanlines(s->ren, &dst, g_active_options.crt_scanlines);
+        }
+        (void)clear_rc;
+        (void)copy_rc;
         SDL_RenderPresent(s->ren);
+    } else {
+        g_setup_prev_valid = 0;
+        g_sw_tex_valid = 0;
+        g_sw_tex_owner = 0;
     }
 }
 
@@ -7959,14 +9247,10 @@ static void sdl_remember_current_human(const realmrun_frontend_session *fs)
         last_human_side = current;
 }
 
-static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
-                                  const realmrun_frontend_session *fs,
-                                  const realmrun_hud_view_model *hud,
-                                  int out_w, int out_h, const SDL_Rect *dst,
-                                  const realmrun_net_mp *net)
+static int sdl_observe_side_panels(const realmrun_frontend_session *fs, const realmrun_net_mp *net)
 {
     if (!fs || !fs->opened)
-        return;
+        return -1;
     const realmrun_game *game = &fs->session.game;
     if (fs != g_panel_proto_fs) {
         sdl_reset_side_panels();
@@ -8008,14 +9292,24 @@ static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
         rr_protocol_reset(&g_panel_protocol);
         g_game_panel_ready[1] = 0;
     }
+    return viewer_side;
+}
 
+static int sdl_draw_side_panels_ex(SDL_Renderer *ren, const game_fb *fb,
+                                  const realmrun_frontend_session *fs,
+                                  const realmrun_hud_view_model *hud,
+                                  int out_w, int out_h, const SDL_Rect *dst,
+                                  int viewer_side, const rr_curved_mesh *curved_mesh, int present_panels,
+                                  int *out_dirty_mask)
+{
+    if (out_dirty_mask) *out_dirty_mask = 0;
+    if (!fs || !fs->opened)
+        return 0;
+    const realmrun_game *game = &fs->session.game;
     rr_rect left, right;
     int scale;
-    if (g_rotation != REALMRUN_ROT_0 || !g_active_options.side_panels ||
-        (int64_t)out_w * 3 <= (int64_t)out_h * 4 ||
-        !rr_sidepanel_layout(out_w, out_h, dst->x, dst->y, dst->w, dst->h,
-                             &left, &right, &scale))
-        return;
+    if (!sdl_side_panels_visible(out_w, out_h, dst, &left, &right, &scale))
+        return 0;
 
     int selected = hud->selected_stack_index;
     if (selected < 0 || selected >= REALMRUN_STACK_POOL || !game->stacks.stacks[selected].used)
@@ -8030,16 +9324,18 @@ static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
             memset(side_rgb[i], 144, sizeof side_rgb[i]);
     }
     sdl_panel_names unit_names = {game, hud};
+    SDL_ScaleMode want_scale = curved_mesh ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
     sdl_pixel_texture *panels[] = {&g_panel_left, &g_panel_right};
     const rr_rect rects[] = {left, right};
+    int drawn = 0;
     for (int i = 0; i < 2; i++) {
         sdl_pixel_texture *panel = panels[i];
         rr_rect r = rects[i];
         int pw = r.w / scale, ph = r.h / scale;
-        SDL_Rect dest = {r.x, r.y, r.w, r.h};
-        int texture_ready = g_game_panel_ready[i] && g_game_panel_ren[i] == ren &&
-                            g_game_panel_w[i] == pw && g_game_panel_h[i] == ph &&
-                            g_game_panel_ep[i] == g_panel_episode_gen;
+        int pixels_ready = g_game_panel_ready[i] && g_game_panel_ren[i] == ren &&
+                           g_game_panel_w[i] == pw && g_game_panel_h[i] == ph &&
+                           g_game_panel_ep[i] == g_panel_episode_gen &&
+                           panel->pixels && panel->renderer == ren && panel->w == pw && panel->h == ph;
         const uint32_t size[] = {pw, ph};
         uint64_t key = sdl_panel_hash_bytes(UINT64_C(14695981039346656037), size, sizeof size);
         key = sdl_panel_hash_bytes(key, &g_panel_episode_gen, sizeof g_panel_episode_gen);
@@ -8069,19 +9365,21 @@ static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
                 key = sdl_panel_hash_name(key, g_panel_protocol.text[ring_idx]);
             }
         }
-        if (!texture_ready || g_game_panel_hash[i] != key) {
+        if (!pixels_ready || g_game_panel_hash[i] != key) {
             g_setup_panel_ready[i] = g_game_panel_ready[i] = 0;
-            if (!sdl_pixel_texture_prepare(panel, ren, pw, ph,
-                                           SDL_PIXELFORMAT_ABGR8888, SDL_ScaleModeNearest))
+            if (!sdl_pixel_texture_prepare_ex(panel, ren, pw, ph,
+                                              SDL_PIXELFORMAT_ABGR8888, want_scale, 0)) {
+                if (curved_mesh || !present_panels) return -1;
                 continue;
+            }
             if (i == 0) {
                 rr_sidepanel_draw_units_ex(panel->pixels, pw, ph, game, selected, viewer_side,
                                            side_name, sdl_panel_unit_name, &unit_names, side_rgb, &stats);
             } else {
                 rr_sidepanel_draw_protocol(panel->pixels, pw, ph, &g_panel_protocol, side_rgb);
             }
-            if (SDL_UpdateTexture(panel->texture, NULL, panel->pixels, pw * 4) != 0)
-                continue;
+            panel->tex_dirty = 1;
+            if (out_dirty_mask) *out_dirty_mask |= (1 << i);
             g_game_panel_ren[i] = ren;
             g_game_panel_w[i] = pw;
             g_game_panel_h[i] = ph;
@@ -8089,8 +9387,59 @@ static void sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
             g_game_panel_ep[i] = g_panel_episode_gen;
             g_game_panel_ready[i] = 1;
         }
-        SDL_RenderCopy(ren, panel->texture, NULL, &dest);
+        if (!present_panels) continue;
+        if (!sdl_pixel_texture_prepare_ex(panel, ren, pw, ph,
+                                          SDL_PIXELFORMAT_ABGR8888, want_scale, 1)) {
+            if (curved_mesh) return -1;
+            continue;
+        }
+        if (panel->tex_dirty) {
+            if (SDL_UpdateTexture(panel->texture, NULL, panel->pixels, pw * 4) != 0) {
+                if (curved_mesh) return -1;
+                continue;
+            }
+            panel->tex_dirty = 0;
+        }
+        if (panel->scale_mode != want_scale) {
+            if (SDL_SetTextureScaleMode(panel->texture, want_scale) != 0) {
+                if (want_scale == SDL_ScaleModeLinear &&
+                    SDL_SetTextureScaleMode(panel->texture, SDL_ScaleModeNearest) == 0)
+                    panel->scale_mode = SDL_ScaleModeNearest;
+                else {
+                    if (curved_mesh) return -1;
+                    continue;
+                }
+            } else {
+                panel->scale_mode = want_scale;
+            }
+        }
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (curved_mesh) {
+            int c0 = i == 0 ? 0 : curved_mesh->split_c1;
+            int c1 = i == 0 ? curved_mesh->split_c0 : curved_mesh->cols;
+            if (sdl_render_curved_slice(ren, panel->texture, curved_mesh, c0, c1, 0, curved_mesh->rows, 0, 2) != 0)
+                return -1;
+        } else
+#else
+        (void)curved_mesh;
+#endif
+        {
+            SDL_Rect dest = {r.x, r.y, r.w, r.h};
+            if (SDL_RenderCopy(ren, panel->texture, NULL, &dest) == 0) drawn++;
+        }
     }
+    if (present_panels && !curved_mesh && drawn == 0) return -1;
+    return 0;
+}
+
+static int sdl_draw_side_panels(SDL_Renderer *ren, const game_fb *fb,
+                                const realmrun_frontend_session *fs,
+                                const realmrun_hud_view_model *hud,
+                                int out_w, int out_h, const SDL_Rect *dst,
+                                int viewer_side, const rr_curved_mesh *curved_mesh)
+{
+    return sdl_draw_side_panels_ex(ren, fb, fs, hud, out_w, out_h, dst,
+                                   viewer_side, curved_mesh, 1, NULL);
 }
 
 static void sdl_fb_text_outlined(game_fb *fb, int x, int y,
@@ -16226,6 +17575,12 @@ static void sdl_loop_cleanup(const sdl_surface *surf, uint8_t *pixels)
     g_xbr_source = NULL;
     g_xbr_source_capacity = 0;
     g_curved_presented = 0;
+    g_curved_out_w = g_curved_out_h = 0;
+    g_curved_full_screen = 0;
+    g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+    g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+    g_curved_mesh.frame = (rr_rect){0, 0, 0, 0};
+    g_curved_mesh_valid = 0;
     g_present_tex = NULL;
     SDL_DestroyTexture(surf->tex);
     SDL_DestroyRenderer(surf->ren);
@@ -19170,7 +20525,10 @@ reopen_episode:
 
         int upload_ok = 1;
         int banner_uploaded = 0;
-        uint64_t uploads_before = uploads;
+        realmrun_rect xbr_dirty[32];
+        int xbr_ndirty = 0;
+        int xbr_full = region.full ? 1 : 0;
+        int sw_full = region.full ? 1 : 0;
         if (region.full) {
             realmrun_rect whole = { 0, 0, game_w, game_h };
             if (upload_rect(surf.tex, fb, whole, scratch) != 0)
@@ -19184,6 +20542,8 @@ reopen_episode:
         } else {
             for (int i = 0; i < region.nrects; i++) {
                 realmrun_rect rect = region.rects[i];
+                if (xbr_ndirty < 32) xbr_dirty[xbr_ndirty++] = rect;
+                else xbr_full = sw_full = 1;
                 if (upload_rect(surf.tex, fb, rect, scratch) != 0)
                     upload_ok = 0;
                 else if (disband_banner_drawn &&
@@ -19196,6 +20556,8 @@ reopen_episode:
         }
         if (disband_idx >= 0 && disband_active && banner_visible && !banner_uploaded) {
             realmrun_rect banner = { disband_bx, disband_by, disband_bw, disband_bh };
+            if (xbr_ndirty < 32) xbr_dirty[xbr_ndirty++] = banner;
+            else xbr_full = sw_full = 1;
             if (upload_rect(surf.tex, fb, banner, scratch) != 0)
                 upload_ok = 0;
             else
@@ -19203,12 +20565,78 @@ reopen_episode:
             uploads++;
         }
 
+        int viewer_side = sdl_observe_side_panels(opts->session, &net);
+        int panels_shown = opts->session && opts->session->opened &&
+                           sdl_side_panels_visible(out_w, out_h, &dst, NULL, NULL, NULL);
+        g_setup_prev_valid = 0;
+        if (!upload_ok) xbr_full = 1;
+        SDL_Texture *frame_tex = sdl_frame_texture(ren, surf.tex, fb, xbr_dirty, xbr_ndirty, xbr_full, 2);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         int clear_rc = SDL_RenderClear(ren);
-        SDL_Texture *frame_tex = sdl_frame_texture(ren, surf.tex, fb, uploads != uploads_before);
-        int copy_rc = sdl_copy_frame(ren, frame_tex, &dst);
-        sdl_draw_crt_scanlines(ren, &dst, g_active_options.crt_scanlines);
-        sdl_draw_side_panels(ren, fb, opts->session, &hud, out_w, out_h, &dst, &net);
+        int full_curved = 0, copy_rc = -1;
+        /* Full-width curvature requires visible panels; otherwise pillarboxes are black
+         * and sdl_copy_frame curves the standalone viewport as a 4:3 tube. */
+        if (clear_rc == 0 && panels_shown && realmrun_options_display_curved(&g_active_options) &&
+            g_rotation == REALMRUN_ROT_0) {
+            int gpu_panel_dirty = 0;
+            if (!sdl_renderer_is_software(ren) && !sdl_curved_geom_in_cooldown(ren, 0) &&
+                !sdl_curved_geom_in_cooldown(ren, 2)) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+                copy_rc = sdl_copy_frame_curved_full(ren, frame_tex, &dst, out_w, out_h);
+                if (copy_rc == 0 && sdl_draw_side_panels_ex(ren, fb, opts->session, &hud, out_w, out_h,
+                                                             &dst, viewer_side, &g_curved_mesh, 1, &gpu_panel_dirty) == 0) {
+                    sdl_curved_geom_set_cooldown(ren, 2, 0);
+                    full_curved = 1;
+                    g_sw_tex_valid = 0;
+                    g_sw_tex_owner = 0;
+                    sdl_draw_curved_crt_scanlines(ren, g_active_options.crt_scanlines);
+                } else {
+                    sdl_curved_geom_set_cooldown(ren, 2, 1);
+                    g_curved_presented = 0;
+                    g_curved_sw = 0;
+                    g_curved_sw_w = g_curved_sw_h = 0;
+                    g_curved_sw_scale = SDL_ScaleModeNearest;
+                    g_curved_out_w = g_curved_out_h = 0;
+                    g_curved_full_screen = 0;
+                    g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+                    g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+                    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                    clear_rc = SDL_RenderClear(ren);
+                }
+#endif
+            }
+            if (!full_curved) {
+                int sw_panel_dirty = 0;
+                if (sdl_draw_side_panels_ex(ren, fb, opts->session, &hud, out_w, out_h,
+                                            &dst, viewer_side, NULL, 0, &sw_panel_dirty) == 0 &&
+                    sdl_present_curved_sw(ren, fb, frame_tex, &dst, out_w, out_h, 1,
+                                          g_active_options.crt_scanlines, xbr_dirty, xbr_ndirty,
+                                          sw_full, gpu_panel_dirty | sw_panel_dirty, 2) == 0) {
+                    copy_rc = 0;
+                    full_curved = 1;
+                }
+            }
+            if (!full_curved) {
+                g_curved_presented = 0;
+                g_curved_sw = 0;
+                g_curved_sw_w = g_curved_sw_h = 0;
+                g_curved_sw_scale = SDL_ScaleModeNearest;
+                g_curved_out_w = g_curved_out_h = 0;
+                g_curved_full_screen = 0;
+                g_curved_frame = (SDL_Rect){0, 0, 0, 0};
+                g_curved_dst = (SDL_Rect){0, 0, 0, 0};
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                clear_rc = SDL_RenderClear(ren);
+            }
+        }
+        if (!full_curved) {
+            /* GPU and stepped-down SW curvature (<= 320x180) failed; clean flat panels keep CRT flat for seamless, visible panels. */
+            int panels_drawn = panels_shown &&
+                sdl_draw_side_panels(ren, fb, opts->session, &hud, out_w, out_h, &dst, viewer_side, NULL) == 0;
+            copy_rc = sdl_copy_frame(ren, frame_tex, fb, &dst, out_w, out_h, xbr_dirty, xbr_ndirty,
+                                     sw_full, 2, !panels_drawn);
+            sdl_draw_crt_scanlines(ren, &dst, g_active_options.crt_scanlines);
+        }
         int flush_rc = 0;
 #if SDL_VERSION_ATLEAST(2, 0, 10)
         flush_rc = SDL_RenderFlush(ren);

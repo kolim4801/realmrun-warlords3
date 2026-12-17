@@ -1,5 +1,7 @@
 #include "sidepanel.h"
 #include "../ui/hud.h"
+#include <float.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -118,6 +120,257 @@ int rr_sidepanel_layout(int w, int h, int x, int y, int dw, int dh,
     if (left) *left = (rr_rect){0, 0, x, h};
     if (right) *right = (rr_rect){x + dw, 0, rw, h};
     return x >= 72 * s && rw >= 72 * s;
+}
+
+static void curved_project_d(double u, double v, const rr_rect *frame,
+                             float *out_x, float *out_y, uint8_t *out_shade)
+{
+    if (!frame || frame->w <= 0 || frame->h <= 0 || !isfinite(u) || !isfinite(v)) {
+        if (out_x) *out_x = 0.0f;
+        if (out_y) *out_y = 0.0f;
+        if (out_shade) *out_shade = 255;
+        return;
+    }
+
+    double ku = u, kv = v;
+    double dx = (double)frame->x + 0.5 * (double)frame->w *
+        (1.0 + ku * (1.0 - (double)RR_CRT_CURVATURE * kv * kv));
+    double dy = (double)frame->y + 0.5 * (double)frame->h *
+        (1.0 + kv * (1.0 - (double)RR_CRT_CURVATURE * ku * ku));
+    double vig = 1.0 - 0.28 * (ku * ku + kv * kv) * 0.5;
+    if (!isfinite(dx)) dx = isnan(dx) ? 0.0 : copysign((double)FLT_MAX, dx);
+    if (!isfinite(dy)) dy = isnan(dy) ? 0.0 : copysign((double)FLT_MAX, dy);
+    if (dx > FLT_MAX) dx = FLT_MAX;
+    else if (dx < -FLT_MAX) dx = -FLT_MAX;
+    if (dy > FLT_MAX) dy = FLT_MAX;
+    else if (dy < -FLT_MAX) dy = -FLT_MAX;
+    if (!(vig >= 0.0)) vig = 0.0;
+    else if (vig > 1.0) vig = 1.0;
+    if (out_x) *out_x = (float)dx;
+    if (out_y) *out_y = (float)dy;
+    if (out_shade) *out_shade = (uint8_t)(255.0 * vig);
+}
+
+void rr_curved_project(float u, float v, const rr_rect *frame,
+                       float *out_x, float *out_y, uint8_t *out_shade)
+{
+    if (!isfinite(u) || !isfinite(v)) {
+        if (out_x) *out_x = 0.0f;
+        if (out_y) *out_y = 0.0f;
+        if (out_shade) *out_shade = 255;
+        return;
+    }
+    curved_project_d(u, v, frame, out_x, out_y, out_shade);
+}
+
+static int build_axis_stops(int base_n, int have_split, double s0, double s1,
+                            double snap_tol, double *out, int *out_i0, int *out_i1)
+{
+    int n = base_n + 1;
+    for (int i = 0; i < n; ++i)
+        out[i] = i == 0 ? -1.0f : i == base_n ? 1.0f :
+                 -1.0f + 2.0f * (double)i / (double)base_n;
+    if (have_split) {
+        double targets[2] = {s0, s1};
+        int used_idx = -1;
+        for (int t = 0; t < 2; ++t) {
+            double target = targets[t];
+            if (target <= -1.0f) {
+                if (t == 0) used_idx = 0;
+                continue;
+            }
+            if (target >= 1.0f) {
+                if (t == 0) used_idx = n - 1;
+                continue;
+            }
+            if (t == 1 && used_idx >= 0 && out[used_idx] == target)
+                continue;
+            int best = -1;
+            for (int i = 1; i < n - 1; ++i)
+                if (i != used_idx && (best < 0 || fabs(out[i] - target) < fabs(out[best] - target))) best = i;
+            if (best >= 1 && best <= n - 2 && best != used_idx && fabs(out[best] - target) <= snap_tol &&
+                out[best - 1] < target && target < out[best + 1]) {
+                out[best] = target;
+                if (t == 0) used_idx = best;
+            } else {
+                int i = 1;
+                while (i < n && out[i] < target) ++i;
+                if ((i == 0 || out[i - 1] < target) && (i == n || target < out[i])) {
+                    for (int j = n; j > i; --j) out[j] = out[j - 1];
+                    out[i] = target;
+                    ++n;
+                    if (t == 0) used_idx = i;
+                }
+            }
+        }
+    }
+    *out_i0 = *out_i1 = 0;
+    for (int i = 1; i < n; ++i) {
+        if (fabs(out[i] - s0) < fabs(out[*out_i0] - s0)) *out_i0 = i;
+        if (fabs(out[i] - s1) < fabs(out[*out_i1] - s1)) *out_i1 = i;
+    }
+    return n - 1;
+}
+
+int rr_curved_mesh_init_split(rr_curved_mesh *mesh, const rr_rect *frame, const rr_rect *split)
+{
+    if (!mesh) return 0;
+    if (!frame || frame->w <= 0 || frame->h <= 0) {
+        *mesh = (rr_curved_mesh){0};
+        return 0;
+    }
+    int have_split = split && split->w > 0 && split->h > 0 &&
+        (split->x != frame->x || split->y != frame->y || split->w != frame->w || split->h != frame->h);
+    rr_rect f = *frame, s = have_split ? *split : *frame;
+    double u0 = fmax(-1.0, fmin(1.0, 2.0 * (double)((int64_t)s.x - f.x) / (double)f.w - 1.0));
+    double u1 = fmax(-1.0, fmin(1.0, 2.0 * (double)((int64_t)s.x + s.w - f.x) / (double)f.w - 1.0));
+    double v0 = fmax(-1.0, fmin(1.0, 2.0 * (double)((int64_t)s.y - f.y) / (double)f.h - 1.0));
+    double v1 = fmax(-1.0, fmin(1.0, 2.0 * (double)((int64_t)s.y + s.h - f.y) / (double)f.h - 1.0));
+    {
+        int ok = 1;
+        *mesh = (rr_curved_mesh){0};
+        mesh->frame = f;
+        mesh->split = s;
+        mesh->cols = build_axis_stops(RR_CRT_MESH_COLS, have_split, u0, u1, 1e-9,
+                                      mesh->u, &mesh->split_c0, &mesh->split_c1);
+        mesh->rows = build_axis_stops(RR_CRT_MESH_ROWS, have_split, v0, v1, 1e-9,
+                                      mesh->v, &mesh->split_r0, &mesh->split_r1);
+        if (have_split && (mesh->split_c0 >= mesh->split_c1 || mesh->split_r0 >= mesh->split_r1)) ok = 0;
+        rr_rect local = {0, 0, f.w, f.h};
+        for (int r = 0; ok && r <= mesh->rows; ++r) {
+            for (int c = 0; c <= mesh->cols; ++c) {
+                float px, py;
+                curved_project_d(mesh->u[c], mesh->v[r], &local, &px, &py, &mesh->shade[r][c]);
+                px = fmaxf(0.0f, fminf((float)f.w, px));
+                py = fmaxf(0.0f, fminf((float)f.h, py));
+                mesh->x[r][c] = px;
+                mesh->y[r][c] = py;
+            }
+        }
+        for (int r = 0; ok && r < mesh->rows; ++r) {
+            for (int c = 0; c < mesh->cols; ++c) {
+                float x00 = mesh->x[r][c], y00 = mesh->y[r][c];
+                float x01 = mesh->x[r][c + 1], y01 = mesh->y[r][c + 1];
+                float x10 = mesh->x[r + 1][c], y10 = mesh->y[r + 1][c];
+                float x11 = mesh->x[r + 1][c + 1], y11 = mesh->y[r + 1][c + 1];
+                float det0 = (x01 - x00) * (y10 - y00) - (x10 - x00) * (y01 - y00);
+                float det1 = (x11 - x01) * (y10 - y01) - (x10 - x01) * (y11 - y01);
+                if (!(det0 > 0.0f && det1 > 0.0f)) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        for (int r = 0; ok && r <= mesh->rows; ++r) {
+            mesh->row_min_y[r] = INFINITY;
+            mesh->row_max_y[r] = -INFINITY;
+            for (int c = 0; c <= mesh->cols; ++c) {
+                mesh->row_min_y[r] = fminf(mesh->row_min_y[r], mesh->y[r][c]);
+                mesh->row_max_y[r] = fmaxf(mesh->row_max_y[r], mesh->y[r][c]);
+            }
+        }
+        if (ok) return 1;
+        *mesh = (rr_curved_mesh){0};
+        return 0;
+    }
+}
+
+int rr_curved_unproject_exact(int x, int y, const rr_rect *frame, float *out_u, float *out_v)
+{
+    if (!frame || frame->w <= 0 || frame->h <= 0) {
+        if (out_u) *out_u = 0.0f;
+        if (out_v) *out_v = 0.0f;
+        return 0;
+    }
+    int64_t rx = (int64_t)x - frame->x, ry = (int64_t)y - frame->y;
+    int in_frame = rx >= 0 && rx < frame->w && ry >= 0 && ry < frame->h;
+    double px = rx < 0 ? -1.0 : rx >= frame->w ? 1.0 : 2.0 * ((double)rx + 0.5) / (double)frame->w - 1.0;
+    double py = ry < 0 ? -1.0 : ry >= frame->h ? 1.0 : 2.0 * ((double)ry + 0.5) / (double)frame->h - 1.0;
+    double u = px, v = py;
+    for (int i = 0; i < 6; ++i) {
+        double dv = fmax(0.25, 1.0 - (double)RR_CRT_CURVATURE * v * v);
+        u = px / dv;
+        double du = fmax(0.25, 1.0 - (double)RR_CRT_CURVATURE * u * u);
+        v = py / du;
+    }
+    double cu = !isfinite(u) ? (isnan(u) ? 0.0 : copysign((double)FLT_MAX, u)) : fmax(-(double)FLT_MAX, fmin((double)FLT_MAX, u));
+    double cv = !isfinite(v) ? (isnan(v) ? 0.0 : copysign((double)FLT_MAX, v)) : fmax(-(double)FLT_MAX, fmin((double)FLT_MAX, v));
+    if (out_u) *out_u = (float)cu;
+    if (out_v) *out_v = (float)cv;
+    return in_frame && u >= -1.0 && u <= 1.0 && v >= -1.0 && v <= 1.0;
+}
+
+int rr_curved_mesh_init(rr_curved_mesh *mesh, const rr_rect *frame)
+{
+    return rr_curved_mesh_init_split(mesh, frame, NULL);
+}
+
+static int curved_triangle_hit(float sx, float sy, const float x[3], const float y[3],
+                               const float u[3], const float v[3], float *out_u, float *out_v)
+{
+    float det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    float e0 = (x[1] - sx) * (y[2] - sy) - (x[2] - sx) * (y[1] - sy);
+    float e1 = (x[2] - sx) * (y[0] - sy) - (x[0] - sx) * (y[2] - sy);
+    float e2 = (x[0] - sx) * (y[1] - sy) - (x[1] - sx) * (y[0] - sy);
+    if (det <= 0.0f || e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) return 0;
+    float inv = 1.0f / det, w0 = e0 * inv, w1 = e1 * inv, w2 = e2 * inv;
+    if (out_u) *out_u = w0 * u[0] + w1 * u[1] + w2 * u[2];
+    if (out_v) *out_v = w0 * v[0] + w1 * v[1] + w2 * v[2];
+    return 1;
+}
+
+int rr_curved_unproject_mesh(const rr_curved_mesh *mesh, int x, int y, float *out_u, float *out_v)
+{
+    const rr_rect *frame = mesh ? &mesh->frame : NULL;
+    if (!frame || frame->w <= 0 || frame->h <= 0 ||
+        mesh->cols <= 0 || mesh->cols > RR_CRT_MESH_MAX_COLS ||
+        mesh->rows <= 0 || mesh->rows > RR_CRT_MESH_MAX_ROWS) {
+        if (out_u) *out_u = 0.0f;
+        if (out_v) *out_v = 0.0f;
+        return 0;
+    }
+
+    int64_t rx = (int64_t)x - frame->x;
+    int64_t ry = (int64_t)y - frame->y;
+    int in_frame = rx >= 0 && rx < frame->w && ry >= 0 && ry < frame->h;
+    float sx = (float)rx + 0.5f, sy = (float)ry + 0.5f;
+    float px = rx < 0 ? -1.0f : rx >= frame->w ? 1.0f : 2.0f * sx / (float)frame->w - 1.0f;
+    float py = ry < 0 ? -1.0f : ry >= frame->h ? 1.0f : 2.0f * sy / (float)frame->h - 1.0f;
+    if (in_frame) {
+        for (int r = 0; r < mesh->rows; ++r) {
+            if (sy < mesh->row_min_y[r] || sy > mesh->row_max_y[r + 1]) continue;
+            for (int c = 0; c < mesh->cols; ++c) {
+                float ua = (float)mesh->u[c], ub = (float)mesh->u[c + 1];
+                float va = (float)mesh->v[r], vb = (float)mesh->v[r + 1];
+                float xx[4] = {mesh->x[r][c], mesh->x[r][c + 1], mesh->x[r + 1][c], mesh->x[r + 1][c + 1]};
+                float yy[4] = {mesh->y[r][c], mesh->y[r][c + 1], mesh->y[r + 1][c], mesh->y[r + 1][c + 1]};
+                if (curved_triangle_hit(sx, sy, (float[]){xx[0], xx[1], xx[2]},
+                                        (float[]){yy[0], yy[1], yy[2]},
+                                        (float[]){ua, ub, ua}, (float[]){va, va, vb}, out_u, out_v) ||
+                    curved_triangle_hit(sx, sy, (float[]){xx[1], xx[3], xx[2]},
+                                        (float[]){yy[1], yy[3], yy[2]},
+                                        (float[]){ub, ub, ua}, (float[]){va, vb, vb}, out_u, out_v))
+                    return 1;
+            }
+        }
+    }
+    float u = px, v = py;
+    for (int i = 0; i < 8; ++i) {
+        float dv = fmaxf(0.25f, 1.0f - RR_CRT_CURVATURE * v * v);
+        u = px / dv;
+        float du = fmaxf(0.25f, 1.0f - RR_CRT_CURVATURE * u * u);
+        v = py / du;
+    }
+    if (out_u) *out_u = u;
+    if (out_v) *out_v = v;
+    return 0;
+}
+
+int rr_curved_unproject(int x, int y, const rr_rect *frame, float *out_u, float *out_v)
+{
+    rr_curved_mesh mesh = {0};
+    rr_curved_mesh_init(&mesh, frame);
+    return rr_curved_unproject_mesh(&mesh, x, y, out_u, out_v);
 }
 
 typedef struct {

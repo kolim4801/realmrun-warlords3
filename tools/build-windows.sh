@@ -6,7 +6,7 @@ usage() {
     printf '%s\n' 'Usage: tools/build-windows.sh [--version V] [--out DIR]'
 }
 
-ver=1.7.1
+ver=1.7.2
 out=dist-win64
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -202,6 +202,9 @@ Display filter (default: CRT scanlines, like our JA2 port):
 
 Shift+F12 (gamepad Back + X) toggles widescreen side panels. Unit info is
 on the left and the protocol log is on the right. Panels auto-hide at 4:3.
+
+Public source repository (GPL-3.0-or-later)
+https://github.com/kolim4801/realmrun-warlords3
 EOF
 
 cat > "$work/setup.nsi" <<'NSIS'
