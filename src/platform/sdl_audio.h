@@ -37,6 +37,25 @@ typedef struct realmrun_sdl_audio {
     int               fadeout_active;
     realmrun_movie_audio movie;   /* movie sink -> music slot (T-M2-04/05) */
     const realmrun_vfs *vfs;      /* for music track lookup; may be NULL */
+    SDL_mutex        *load_mu;
+    SDL_cond         *load_cv;
+    SDL_Thread       *load_thread;
+    int               load_running;
+    int               load_queued;
+    uint64_t          load_queued_gen;
+    int               load_queued_track;
+    int               load_queued_loop;
+    uint32_t          load_queued_rate;
+    char              load_queued_path[1024];
+    int               load_ready;
+    int               load_err;
+    int               load_track;
+    int               last_async_failed_track;
+    int               rotation_remaining;
+    realmrun_music    load_staged;
+    uint64_t          load_gen;
+    uint64_t          load_done_gen;
+    Uint32            wake_event_type;
     int16_t           music_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
     int16_t           fadeout_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
     int16_t           movie_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
@@ -54,6 +73,7 @@ void realmrun_sdl_audio_close(realmrun_sdl_audio *a);
 
 /* Reap a finished fadeout decoder on the main thread. */
 void realmrun_sdl_audio_pump(realmrun_sdl_audio *a);
+int realmrun_sdl_audio_take_async_failure(realmrun_sdl_audio *a, int *out_track);
 
 /* Thread-safe (locks the device) sfx trigger; returns the mixer voice handle
  * or -1. `snd` and its PCM must outlive playback. */
@@ -61,6 +81,12 @@ int  realmrun_sdl_audio_play_sfx(realmrun_sdl_audio *a, const realmrun_sound *sn
 
 /* Thread-safe music controls (lock the device around the core call). */
 realmrun_err realmrun_sdl_audio_play_music(realmrun_sdl_audio *a, int track, int loop);
+/* Music loading controls and pump are called from the main thread. Call
+ * cancel_pending before SDL_Quit() whenever async loading has been used.
+ * Exclude other audio calls while closing or destroying this object. */
+void realmrun_sdl_audio_set_wake_event(realmrun_sdl_audio *a, Uint32 wake_event_type);
+void realmrun_sdl_audio_cancel_pending(realmrun_sdl_audio *a);
+realmrun_err realmrun_sdl_audio_play_music_async(realmrun_sdl_audio *a, int track, int loop);
 void realmrun_sdl_audio_stop_music(realmrun_sdl_audio *a);
 
 void realmrun_sdl_audio_set_volumes(realmrun_sdl_audio *a, int master, int sfx, int music);

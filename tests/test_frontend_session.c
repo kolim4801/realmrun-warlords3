@@ -1930,8 +1930,10 @@ static void test_terrain_scroll_cache(void)
     realmrun_frontend_session *fs = calloc(1, sizeof(*fs));
     realmrun_map_sprites *sprites = calloc(1, sizeof(*sprites));
     uint8_t *city_pixels = malloc(CITY_W * CITY_H);
-    CHECK(fs && sprites && city_pixels);
-    if (!fs || !sprites || !city_pixels) {
+    uint8_t *terrain_pixels = malloc(384 * 768);
+    CHECK(fs && sprites && city_pixels && terrain_pixels);
+    if (!fs || !sprites || !city_pixels || !terrain_pixels) {
+        free(terrain_pixels);
         free(fs);
         free(sprites);
         free(city_pixels);
@@ -1942,7 +1944,7 @@ static void test_terrain_scroll_cache(void)
         for (unsigned x = 0; x < MAP_W; x++) {
             uint8_t *cell = cells + (y * MAP_W + x) * REALMRUN_MAP_CELL;
             cell[REALMRUN_CELL_AREA] = (uint8_t)(x + 2 * y + 1);
-            cell[REALMRUN_CELL_GRAPHIC] = (uint8_t)(2 * x + y);
+            cell[REALMRUN_CELL_GRAPHIC] = (uint8_t)(((2 * x + y) % 8) * 32);
         }
     }
     for (unsigned i = 0; i < REALMRUN_TERRCOL_RECORDS * REALMRUN_TERRCOL_RAMP; i++) {
@@ -1966,13 +1968,25 @@ static void test_terrain_scroll_cache(void)
     sprites->city_styles[0] = (realmrun_pcx){ .width = CITY_W, .height = CITY_H,
                                              .pixels = city_pixels };
     sprites->any_loaded = sprites->have_city[0] = 1;
+    for (unsigned i = 0; i < 384u * 768u; i++)
+        terrain_pixels[i] = (uint8_t)(1 + (i / 384 + i % 384) % 200);
+    sprites->terrain[0] = (realmrun_pcx){ .width = 384, .height = 768, .pixels = terrain_pixels };
+    sprites->woods = sprites->road = sprites->ruin_types[0] = sprites->terrain[0];
+    sprites->have_terrain[0] = sprites->have_woods = sprites->have_road = sprites->have_ruin[0] = 1;
+    for (unsigned i = 0; i < 256; i++)
+        sprites->terrain_lut[0][i] = sprites->woods_lut[i] = sprites->road_lut[i] = sprites->ruin_lut[0][i] = (uint8_t)i;
+    cells[(2 * MAP_W + 2) * REALMRUN_MAP_CELL + REALMRUN_CELL_STRUCTURE] = 0x41;
+    uint8_t ruin_record[145] = {0};
+    put_u16le(ruin_record, 0, 3);
+    put_u16le(ruin_record, 2, 2);
+    realmrun_placement_table ruins = { .records = ruin_record, .count = 1, .stride = 145, .x_off = 0, .y_off = 2 };
 
     realmrun_placement_table placements = {0};
     realmrun_city_table cities = { .count = 1, .cities = {{ .x = 2, .y = 2,
                                                            .side = 1, .level = 1 }} };
     fs->scene = (realmrun_map_scene){
         .map = &map, .terrcol = &terrcol, .sprites = sprites,
-        .cities = &placements, .live_cities = &cities
+        .cities = &placements, .live_cities = &cities, .ruins = &ruins
     };
     fs->opened = 1;
     realmrun_map_view_init(&fs->view, VIEW_W, VIEW_H, 24);
@@ -1984,6 +1998,20 @@ static void test_terrain_scroll_cache(void)
     check_terrain_cache_render(fs, 0, 0);
     CHECK(fs->tc_valid);
     check_terrain_cache_render(fs, 0, 0);
+    realmrun_frontend_session_invalidate_terrain(fs);
+    CHECK(!fs->tc_valid);
+    check_terrain_cache_render(fs, 0, 0);
+    for (unsigned tick = 0; tick < 4; tick++) {
+        fs->view.anim_tick = (uint8_t)tick;
+        check_terrain_cache_render(fs, 0, 0);
+    }
+    realmrun_rect anim_rects[16];
+    CHECK(realmrun_frontend_session_anim_dirty_rects(fs, 0, 0, VIEW_W, VIEW_H, anim_rects, 16) > 0);
+    sprites->have_terrain[0] = 0;
+    fs->scene.cities = NULL;
+    CHECK(realmrun_frontend_session_anim_dirty_rects(fs, 0, 0, VIEW_W, VIEW_H, anim_rects, 16) == 0);
+    sprites->have_terrain[0] = 1;
+    fs->scene.cities = &placements;
     cells[(2 * MAP_W + 2) * REALMRUN_MAP_CELL + REALMRUN_CELL_GRAPHIC] ^= 7;
     realmrun_frontend_session_invalidate_terrain(fs);
     check_terrain_cache_render(fs, 0, 0);
@@ -2025,6 +2053,7 @@ static void test_terrain_scroll_cache(void)
     realmrun_frontend_session_close(fs);
     CHECK(fs->terrain_cache == NULL);
     free(fs);
+    free(terrain_pixels);
     free(city_pixels);
     free(sprites);
 }

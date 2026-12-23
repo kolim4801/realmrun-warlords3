@@ -6,6 +6,7 @@ add_library(realmrun_platform STATIC
     save_slots.c
     sdl_preset.c
     sdl_smooth.c
+    sdl_async_save.c
     sidepanel.c
     ttf_atlas.c
     xbr_cpu.c

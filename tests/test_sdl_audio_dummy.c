@@ -1,8 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* macOS hides mkdtemp under strict POSIX */
 #include "test_util.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../src/platform/sdl_audio.h"
 
@@ -24,6 +30,8 @@ int main(void)
         return 77;
     CHECK(a.dev != 0);
     CHECK(realmrun_sdl_audio_play_music(&a, 1, 1) == REALMRUN_E_NOT_FOUND);
+    realmrun_sdl_audio_set_wake_event(&a, SDL_USEREVENT);
+    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_E_NOT_FOUND);
     realmrun_sdl_audio_pump(&a);
     CHECK(a.fadeout_active == 0);
     SDL_LockAudioDevice(a.dev);
@@ -73,6 +81,75 @@ int main(void)
 
     realmrun_sdl_audio_close(&a);
     CHECK(a.dev == 0);
+
+    /* A resolvable invalid Ogg exercises worker cleanup even without Vorbis. */
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char root[1024];
+    size_t tmp_len = strlen(tmp);
+    while (tmp_len > 1 && tmp[tmp_len - 1] == '/') --tmp_len;
+    CHECK(tmp_len < sizeof(root) - sizeof("/rr_audio_XXXXXX"));
+    if (tmp_len >= sizeof(root) - sizeof("/rr_audio_XXXXXX")) TEST_EXIT();
+    int root_len = snprintf(root, sizeof(root), "%.*s%srr_audio_XXXXXX",
+                            (int)tmp_len, tmp, tmp_len == 1 && tmp[0] == '/' ? "" : "/");
+    CHECK(root_len > 0 && (size_t)root_len < sizeof(root));
+    if (root_len <= 0 || (size_t)root_len >= sizeof(root)) TEST_EXIT();
+    char *dir = mkdtemp(root);
+    CHECK(dir != NULL);
+    if (dir) {
+        char music_dir[sizeof(root) + 6], track_path[sizeof(root) + 18];
+        snprintf(music_dir, sizeof(music_dir), "%s/MUSIC", dir);
+        snprintf(track_path, sizeof(track_path), "%s/Track01.ogg", music_dir);
+        CHECK(mkdir(music_dir, 0700) == 0);
+        FILE *file = fopen(track_path, "wb");
+        CHECK(file != NULL);
+        if (file) {
+            CHECK(fputs("invalid ogg", file) >= 0);
+            CHECK(fclose(file) == 0);
+            realmrun_vfs *vfs = NULL;
+            CHECK(realmrun_vfs_open(&vfs, dir, NULL, NULL) == REALMRUN_OK);
+            if (vfs) {
+                if (realmrun_sdl_audio_open(&a, vfs, 22050, 0) == REALMRUN_OK) {
+                    realmrun_sdl_audio_set_wake_event(&a, SDL_USEREVENT);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 2, 1) == REALMRUN_E_NOT_FOUND);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    SDL_LockMutex(a.load_mu);
+                    while (a.load_running) SDL_CondWait(a.load_cv, a.load_mu);
+                    SDL_UnlockMutex(a.load_mu);
+                    realmrun_sdl_audio_pump(&a);
+                    int failed_track = 0;
+                    CHECK(realmrun_sdl_audio_take_async_failure(&a, &failed_track) == 1);
+                    CHECK(failed_track == 1);
+                    CHECK(realmrun_sdl_audio_take_async_failure(&a, &failed_track) == 0);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    realmrun_sdl_audio_stop_music(&a);
+                    CHECK(a.music.playing == 0);
+                    SDL_LockMutex(a.load_mu);
+                    CHECK(!a.load_queued && !a.load_ready);
+                    SDL_UnlockMutex(a.load_mu);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    CHECK(realmrun_sdl_audio_play_music(&a, 2, 1) == REALMRUN_E_NOT_FOUND);
+                    SDL_LockMutex(a.load_mu);
+                    CHECK(!a.load_queued && !a.load_ready);
+                    SDL_UnlockMutex(a.load_mu);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    realmrun_sdl_audio_cancel_pending(&a);
+                    SDL_LockMutex(a.load_mu);
+                    CHECK(a.load_thread == NULL && !a.load_queued && !a.load_ready);
+                    SDL_UnlockMutex(a.load_mu);
+                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    realmrun_sdl_audio_close(&a);
+                    CHECK(a.dev == 0 && a.load_mu == NULL);
+                } else {
+                    CHECK(0);
+                }
+                realmrun_vfs_close(vfs);
+            }
+            unlink(track_path);
+        }
+        rmdir(music_dir);
+        rmdir(dir);
+    }
 
     TEST_EXIT();
 }

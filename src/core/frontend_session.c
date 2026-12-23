@@ -435,6 +435,7 @@ static void load_map_sprites(realmrun_frontend_session *fs)
  * Mirrors tools/mapview_main.c's load_scene; every pointer borrows `fs->scn`. */
 static void build_scene(realmrun_frontend_session *fs)
 {
+    realmrun_frontend_session_invalidate_terrain(fs);
     const realmrun_map *map = realmrun_scenario_map(fs->scn);
 
     size_t tlen = 0;
@@ -1889,7 +1890,7 @@ void realmrun_frontend_session_close(realmrun_frontend_session *fs)
 static void tc_ensure_buffer(realmrun_frontend_session *fs, int view_w, int view_h)
 {
     if (view_w != fs->tc_w || view_h != fs->tc_h)
-        fs->tc_valid = 0;
+        realmrun_frontend_session_invalidate_terrain(fs);
     if (view_w <= 0 || view_h <= 0 ||
         (size_t)view_w > REALMRUN_TERRAIN_CACHE_MAX / (size_t)view_h)
         return;
@@ -1898,7 +1899,7 @@ static void tc_ensure_buffer(realmrun_frontend_session *fs, int view_w, int view
     if (need > fs->terrain_cache_cap) {
         uint8_t *buf = realloc(fs->terrain_cache, need);
         if (!buf) {
-            fs->tc_valid = 0;
+            realmrun_frontend_session_invalidate_terrain(fs);
             return;
         }
         fs->terrain_cache = buf;
@@ -2070,12 +2071,24 @@ void realmrun_frontend_session_render_at(realmrun_frontend_session *fs,
 
     uint64_t sig = tc_scene_signature(&fs->view, &sc);
     if (fs->tc_valid && fs->tc_w == vw && fs->tc_h == vh &&
-        fs->tc_tile_px == fs->view.tile_px && fs->tc_anim_tick == fs->view.anim_tick &&
+        fs->tc_tile_px == fs->view.tile_px &&
         fs->tc_shade_areas == fs->view.shade_areas && fs->tc_sprites_hidden == hidden &&
         fs->tc_map == sc.map && fs->tc_sprites == sc.sprites && fs->tc_scene_sig == sig) {
         long dx = fs->view.scroll_x - fs->tc_scroll_x;
         long dy = fs->view.scroll_y - fs->tc_scroll_y;
-        if (dx > -vw && dx < vw && dy > -vh && dy < vh &&
+        if (fs->tc_anim_tick != fs->view.anim_tick) {
+            if (dx == 0 && dy == 0 && !fs->view.dirty) {
+                realmrun_rect rects[16];
+                int n = realmrun_map_render_anim_bounds(&fs->view, &sc, rects, 16);
+                for (int i = 0; i < n; i++)
+                    realmrun_map_render_clipped(&fs->view, &sc, fs->terrain_cache,
+                        vw, vh, 0, 0, rects[i].x, rects[i].y, rects[i].w, rects[i].h);
+                fs->tc_anim_tick = fs->view.anim_tick;
+                tc_blit_to_fb(fs->terrain_cache, vw, vh, fb, fb_w, fb_h, dst_x, dst_y);
+                fs->view.dirty = 0;
+                return;
+            }
+        } else if (dx > -vw && dx < vw && dy > -vh && dy < vh &&
             !(fs->view.dirty && dx == 0 && dy == 0)) {
             if (dx != 0 || dy != 0)
                 tc_scroll(fs, &sc, vw, vh, (int)dx, (int)dy);
@@ -2340,6 +2353,7 @@ int realmrun_frontend_raze_site(realmrun_frontend_session *fs, int site_index, i
     }
     if (!present) return 0;
     int prev_owner = fs->site_owner[site_index];
+    realmrun_frontend_session_invalidate_terrain(fs);
     fs->site_razed[site_index] = 1;
     fs->site_owner[site_index] = 0;
     fe_add_i32_sat(&g->sides[side].treasury, 50);
@@ -2458,6 +2472,7 @@ static int frontend_ai_on_sage_ruin(void *ctx, int side, int stack_idx, int ridx
             }
         }
     }
+    realmrun_frontend_session_invalidate_terrain(fs);
     realmrun_ruin_search_mark(&fs->ruin_search, ridx);
     realmrun_frontend_mark_ruin_seen_searched(fs, side, ridx);
     return 1;
@@ -4937,4 +4952,27 @@ realmrun_err realmrun_frontend_cast_hero_spell(realmrun_frontend_session *fs,
                        : h->level;
     return realmrun_game_cast_spell(g, side, hero_arg, spl,
                                     target_x, target_y, out);
+}
+
+int realmrun_frontend_session_anim_dirty_rects(const realmrun_frontend_session *fs,
+    int dst_x, int dst_y, int fb_w, int fb_h, realmrun_rect *out_rects, int max_rects)
+{
+    if (!fs || !fs->opened || !fs->scene.map || !out_rects || max_rects <= 0 ||
+        fb_w <= 0 || fb_h <= 0) return 0;
+    realmrun_map_scene sc = fs->scene;
+    if (realmrun_frontend_session_sprites_hidden(fs)) sc.cities = NULL;
+    int n = realmrun_map_render_anim_bounds(&fs->view, &sc, out_rects, max_rects);
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t x = (int64_t)out_rects[i].x + dst_x;
+        int64_t y = (int64_t)out_rects[i].y + dst_y;
+        int64_t x1 = x + out_rects[i].w, y1 = y + out_rects[i].h;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x1 > fb_w) x1 = fb_w;
+        if (y1 > fb_h) y1 = fb_h;
+        if (x1 > x && y1 > y)
+            out_rects[kept++] = (realmrun_rect){(int)x, (int)y, (int)(x1-x), (int)(y1-y)};
+    }
+    return kept;
 }

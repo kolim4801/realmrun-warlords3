@@ -322,6 +322,12 @@ typedef struct {
      * when the GUI receives SDL_QUIT). When non-zero, the turn stops early
      * and sets out_report->aborted = 1. NULL preserves baseline behavior. */
     const int *abort_flag;
+    /* Optional same-thread, non-blocking event pump called periodically during
+     * per-stack/target planning. It may set *abort_flag to 1 to stop the turn;
+     * it must not reenter the AI. NULL leaves behavior and RNG/save bytes
+     * unchanged. */
+    void (*on_think)(void *ctx);
+    void *on_think_ctx;
 } realmrun_ai_config;
 
 /* What the AI did this turn (per-side action tally for the headless sim / tests). */

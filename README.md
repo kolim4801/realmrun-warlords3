@@ -1,6 +1,6 @@
 # realmrun — native engine for Warlords III: Darklords Rising
 
-**realmrun v1.8.0** is an unofficial, clean-room native engine (portable **C11 + SDL2**, `GPL-3.0-or-later`) that
+**realmrun v1.9.0** is an unofficial, clean-room native engine (portable **C11 + SDL2**, `GPL-3.0-or-later`) that
 plays your own copy of *Warlords III: Darklords Rising* (1998) natively on **Windows x64, macOS Apple Silicon,
 Linux x86_64 and Linux ARM64** — including handhelds and SBCs (MSI Claw, Steam Deck, Khadas VIM1S, Raspberry Pi).
 No Wine, no Proton. It ships **zero** original game data: you bring your own GOG copy.
@@ -14,23 +14,23 @@ Latest release notes: https://goodoldgames.dev/en/post/devlog-warlords-iii-v172-
 > Not affiliated with, endorsed by or sponsored by the original developer, publisher, any rights holder or any
 > store. All trademarks belong to their owners. See [`LEGAL.md`](LEGAL.md).
 
-## Downloads (v1.8.0)
+## Downloads (v1.9.0)
 
 All files are also attached to the GitHub release and mirrored on goodoldgames.dev. SHA-256 sums are in
-[`MANIFEST.txt`](https://goodoldgames.dev/media/realmrun-1.8.0-MANIFEST.txt) and on the release page.
-GitHub release: https://github.com/kolim4801/realmrun-warlords3/releases/tag/v1.8.0.
+[`MANIFEST.txt`](https://goodoldgames.dev/media/realmrun-1.9.0-MANIFEST.txt) and on the release page.
+GitHub release: https://github.com/kolim4801/realmrun-warlords3/releases/tag/v1.9.0.
 
 | Platform | Package | Link |
 | :-- | :-- | :-- |
-| Windows x64 | Per-user installer (no admin, bundled `innoextract.exe`) | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-win64-setup.exe |
-| Windows x64 | Portable ZIP | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-win64.zip |
-| macOS (Apple Silicon) | `.dmg` (ad-hoc signed, **not** Apple-notarized) | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-macos-arm64.dmg |
-| macOS (Apple Silicon) | portable `.tar.gz` | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-macos-arm64.tar.gz |
-| Linux x86_64 | Graphical setup wizard `.run` (recommended) | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-linux-x86_64.run |
-| Linux ARM64 | Graphical setup wizard `.run` (VIM1S, Raspberry Pi, ARM64 handhelds) | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-linux-aarch64.run |
-| Linux | Lightweight online wizard | https://goodoldgames.dev/media/warlords3-setup-wizard-1.8.0-linux-x86_64 · https://goodoldgames.dev/media/warlords3-setup-wizard-1.8.0-linux-aarch64 |
-| Linux | portable `.tar.gz` (advanced) | https://goodoldgames.dev/media/warlords3-native-port-1.8.0-linux-x86_64.tar.gz · https://goodoldgames.dev/media/warlords3-native-port-1.8.0-linux-aarch64.tar.gz |
-| Any | Source archive | https://goodoldgames.dev/media/realmrun-1.8.0-src.tar.gz |
+| Windows x64 | Per-user installer (no admin, bundled `innoextract.exe`) | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-win64-setup.exe |
+| Windows x64 | Portable ZIP | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-win64.zip |
+| macOS (Apple Silicon) | `.dmg` (ad-hoc signed, **not** Apple-notarized) | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-macos-arm64.dmg |
+| macOS (Apple Silicon) | portable `.tar.gz` | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-macos-arm64.tar.gz |
+| Linux x86_64 | Graphical setup wizard `.run` (recommended) | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-linux-x86_64.run |
+| Linux ARM64 | Graphical setup wizard `.run` (VIM1S, Raspberry Pi, ARM64 handhelds) | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-linux-aarch64.run |
+| Linux | Lightweight online wizard | https://goodoldgames.dev/media/warlords3-setup-wizard-1.9.0-linux-x86_64 · https://goodoldgames.dev/media/warlords3-setup-wizard-1.9.0-linux-aarch64 |
+| Linux | portable `.tar.gz` (advanced) | https://goodoldgames.dev/media/warlords3-native-port-1.9.0-linux-x86_64.tar.gz · https://goodoldgames.dev/media/warlords3-native-port-1.9.0-linux-aarch64.tar.gz |
+| Any | Source archive | https://goodoldgames.dev/media/realmrun-1.9.0-src.tar.gz |
 
 macOS: because the build is not notarized, Gatekeeper asks you to approve it once (System Settings → Privacy &
 Security → *Open Anyway*), or compile from source.
@@ -40,11 +40,11 @@ Security → *Open Anyway*), or compile from source.
 1. Buy/download **Warlords III: Darklords Rising** from GOG (`setup_warlords_iii_darklords_rising_*.exe`) and put the
    installer in your *Downloads* folder (or have your installed game folder ready).
 2. Run the installer for your platform:
-   - **Windows**: run `warlords3-native-port-1.8.0-win64-setup.exe`, start *Warlords III (realmrun)* and pick your
+   - **Windows**: run `warlords3-native-port-1.9.0-win64-setup.exe`, start *Warlords III (realmrun)* and pick your
      game folder or your GOG installer — the bundled `innoextract.exe` unpacks it for you, no internet needed.
    - **macOS**: drag the app to *Applications*, open it, pick your game folder or GOG installer (bundled
      `innoextract`). Hold **Option** while starting, or use *Options → Change Data Folder on Restart*, to choose again.
-   - **Linux**: `chmod +x warlords3-native-port-1.8.0-linux-x86_64.run && ./warlords3-native-port-1.8.0-linux-x86_64.run` (or `warlords3-native-port-1.8.0-linux-aarch64.run` on ARM64).
+   - **Linux**: `chmod +x warlords3-native-port-1.9.0-linux-x86_64.run && ./warlords3-native-port-1.9.0-linux-x86_64.run` (or `warlords3-native-port-1.9.0-linux-aarch64.run` on ARM64).
      The wizard works with mouse, keyboard, **controller** and **touch**, scales to small handheld screens, finds your
      GOG installer or folder, and unpacks it with the bundled `innoextract` — fully offline. The online wizard verifies
      its download with SHA-256 first and works with BusyBox tools (Buildroot handhelds).
@@ -52,13 +52,16 @@ Security → *Open Anyway*), or compile from source.
      or `./install --original /path/to/game-folder`.
 3. Launch from the menu/desktop shortcut or `~/.local/bin/warlords3-native-port`.
 
-## What's New in v1.8.0 — Smoothness Overhaul
+## What's New in v1.9.0 — Fluidity & Low-Latency
 
-- Terrain scroll-blit cache, GPU cursor overlay and cursor-only presentation, with fallback rendering.
-- Flat CRT scanlines use a single textured quad; VSync and Smooth Motion are selectable options.
-- Sub-tile march interpolation, camera glide, pan inertia and left-stick magnetism smooth movement.
-- AI real-time and touch fast-forward controls with hotkeys, plus approximately 250 ms audio crossfades.
-- Verified: Linux x86_64 117/117 ASan/UBSan CTest, macOS arm64 100/100 CTest, and public CI 115/115 ASan/UBSan CTest. Stripped binaries: x86_64 1.8 MiB and VIM1S Cortex-A35 1.5 MiB.
+- VSync and high-resolution deadline pacing at 60/120 Hz with zero busy-spin.
+- O(1) terrain cache and animated-only water and flag updates.
+- Tight dirty rectangles for marching and cursor updates.
+- Fixed-point integer indexed xBR, cached palette LUT and `SDL_LockTexture` uploads.
+- Non-blocking AI `on_think`, smooth AI steps and live side panels.
+- Latest-wins background autosave and asynchronous Ogg loading.
+- Smooth zoom easing (1–128 px) and rotation-aware combat and capture tile flashes.
+- Release link-time optimization (LTO).
 
 ## Display filters and controls
 

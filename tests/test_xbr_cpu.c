@@ -1,5 +1,6 @@
 #include "platform/xbr_cpu.h"
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -55,6 +56,47 @@ static void check(int w, int h, int factor)
     }
 }
 
+static void check_indexed(int factor)
+{
+    enum { W = 79, H = 71, GUARD = 16 };
+    uint8_t pal[768], idx[W*H], src[4*W*H];
+    size_t bytes = 4u*W*H*factor*factor;
+    uint8_t rgba_out[bytes + 2*GUARD], indexed_out[bytes + 2*GUARD];
+    const int rects[][4] = {
+        {0, 0, W, H}, {-7, -5, 47, 39},
+        {W-23, H-19, 50, 40}, {-20, 10, 5, 7},
+        {INT_MAX, INT_MAX, INT_MAX, INT_MAX}
+    };
+    for (int i = 0; i < 768; ++i) pal[i] = (uint8_t)(i*73 + i/7);
+    for (int i = 0; i < W*H; ++i) idx[i] = (uint8_t)(i*31 + i/W*17 + (i%W)/3);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) pal[3*idx[0]] ^= 0xff;
+        for (int i = 0; i < W*H; ++i) {
+            memcpy(src + 4*i, pal + 3*idx[i], 3);
+            src[4*i+3] = (uint8_t)i;
+        }
+        for (size_t r = 0; r < sizeof rects / sizeof rects[0]; ++r) {
+            memset(rgba_out, 0xab, sizeof rgba_out);
+            memset(indexed_out, 0xab, sizeof indexed_out);
+            assert(realmrun_xbr_scale_rect(src, W, H, rgba_out + GUARD, factor,
+                   rects[r][0], rects[r][1], rects[r][2], rects[r][3]));
+            assert(realmrun_xbr_scale_indexed_rect(idx, pal, W, H, indexed_out + GUARD,
+                   factor, rects[r][0], rects[r][1], rects[r][2], rects[r][3]));
+            assert(!memcmp(rgba_out, indexed_out, sizeof rgba_out));
+            for (int i = 0; i < GUARD; ++i) {
+                assert(indexed_out[i] == 0xab);
+                assert(indexed_out[GUARD + bytes + i] == 0xab);
+            }
+        }
+    }
+    assert(!realmrun_xbr_scale_indexed_rect(NULL, pal, W, H, indexed_out, factor, 0, 0, W, H));
+    assert(!realmrun_xbr_scale_indexed_rect(idx, NULL, W, H, indexed_out, factor, 0, 0, W, H));
+    assert(!realmrun_xbr_scale_indexed_rect(idx, pal, 0, H, indexed_out, factor, 0, 0, W, H));
+    assert(!realmrun_xbr_scale_indexed_rect(idx, pal, W, H, NULL, factor, 0, 0, W, H));
+    assert(!realmrun_xbr_scale_indexed_rect(idx, pal, W, H, indexed_out, 4, 0, 0, W, H));
+    assert(!realmrun_xbr_scale_indexed_rect(idx, pal, INT_MAX, INT_MAX, indexed_out, 3, 0, 0, 1, 1));
+}
+
 int main(void)
 {
     for (int factor = 2; factor <= 3; ++factor) {
@@ -62,6 +104,8 @@ int main(void)
         check(1, 7, factor);
         check(9, 1, factor);
         check(11, 9, factor);
+        check_indexed(factor);
     }
+    realmrun_xbr_free_scratch();
     puts("xbr_cpu: OK");
 }

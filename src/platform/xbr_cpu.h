@@ -6,3 +6,7 @@
 int realmrun_xbr_scale(const uint8_t *src, int w, int h, uint8_t *dst, int factor);
 int realmrun_xbr_scale_rect(const uint8_t *src, int w, int h, uint8_t *dst,
                              int factor, int rx, int ry, int rw, int rh);
+int realmrun_xbr_scale_indexed_rect(const uint8_t *idx_src, const uint8_t pal[768],
+                                    int w, int h, uint8_t *dst, int factor,
+                                    int rx, int ry, int rw, int rh);
+void realmrun_xbr_free_scratch(void);

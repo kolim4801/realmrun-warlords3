@@ -51,6 +51,17 @@ endif()
 # realmrun targets via realmrun_apply_tune() below.
 option(REALMRUN_TUNE_A35 "Tune for ARM Cortex-A35 (-mcpu=cortex-a35)" OFF)
 option(REALMRUN_MTUNE_A35 "Schedule portable ARM64 builds for Cortex-A35 (-mtune=cortex-a35)" OFF)
+option(REALMRUN_LTO "Enable link-time optimization in Release builds" ON)
+
+if(REALMRUN_LTO AND NOT REALMRUN_SANITIZE)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT REALMRUN_IPO_OK OUTPUT REALMRUN_IPO_ERR LANGUAGES C)
+    if(REALMRUN_IPO_OK)
+        message(STATUS "Release LTO: supported")
+    else()
+        message(STATUS "Release LTO: unavailable (${REALMRUN_IPO_ERR})")
+    endif()
+endif()
 
 include(CheckCCompilerFlag)
 set(_rr_tune_flag "")
@@ -77,6 +88,9 @@ function(realmrun_apply_tune target)
     if(_rr_tune_flag)
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:C>:${_rr_tune_flag}>)
+    endif()
+    if(REALMRUN_LTO AND NOT REALMRUN_SANITIZE AND REALMRUN_IPO_OK)
+        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     endif()
 endfunction()
 

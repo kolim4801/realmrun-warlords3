@@ -206,6 +206,9 @@ void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
                          uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y);
 
 /* Further restricts drawing to the supplied rectangle in framebuffer coordinates. */
+int realmrun_map_render_anim_bounds(const realmrun_map_view *v, const realmrun_map_scene *scene,
+                                    realmrun_rect *out_rects, int max_rects);
+
 void realmrun_map_render_clipped(realmrun_map_view *v, const realmrun_map_scene *scene,
                                  uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y,
                                  int clip_x, int clip_y, int clip_w, int clip_h);

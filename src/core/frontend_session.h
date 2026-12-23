@@ -320,14 +320,13 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
 /* Release every owned resource and zero `fs` (safe on a zeroed/never-opened fs). */
 void realmrun_frontend_session_close(realmrun_frontend_session *fs);
 
-/* Call after mutating map->cells, terrcol->data, or placement records in place
- * without replacing their pointers or setting view.dirty on a stationary frame.
- * This avoids an O(map size) scan on every scroll frame. */
-void realmrun_frontend_session_invalidate_terrain(realmrun_frontend_session *fs);
-
 /* (Re)size the map viewport to `view_w` x `view_h` framebuffer pixels, keeping
  * the scroll clamped. Call once the platform layer knows its framebuffer size
  * (and again on a logical-size change). No-op / no alloc. */
+void realmrun_frontend_session_invalidate_terrain(realmrun_frontend_session *fs);
+int realmrun_frontend_session_anim_dirty_rects(const realmrun_frontend_session *fs,
+    int dst_x, int dst_y, int fb_w, int fb_h, realmrun_rect *out_rects, int max_rects);
+
 void realmrun_frontend_session_set_viewport(realmrun_frontend_session *fs,
                                             int view_w, int view_h);
 

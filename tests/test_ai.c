@@ -2396,6 +2396,58 @@ static void test_scratch_too_small(void)
     cleanup_fixture(dir);
 }
 
+typedef struct {
+    int calls;
+    int *abort_flag;
+} think_test_ctx;
+
+static void test_on_think(void *ctx)
+{
+    think_test_ctx *think = ctx;
+    think->calls++;
+    if (think->abort_flag) *think->abort_flag = 1;
+}
+
+static void test_think_callback(void)
+{
+    char dir[1024];
+    const city_spec cs[] = {{"Home", 1, 1, 10, "foot", 1}};
+    const int active[] = {1};
+    realmrun_scenario *scn = open_fixture(dir, 8, 8, 8, NULL, cs, 1, active, 1);
+    if (scn) {
+        realmrun_game *g = calloc(1, sizeof(*g));
+        realmrun_game_config cfg = base_cfg();
+        CHECK(realmrun_game_init(g, scn, &cfg) == REALMRUN_OK);
+        int abort_flag = 0;
+        think_test_ctx think = {0, &abort_flag};
+        realmrun_ai_config ai = {0};
+        realmrun_ai_report rep;
+        ai.difficulty = 1;
+        ai.abort_flag = &abort_flag;
+        ai.on_think = test_on_think;
+        ai.on_think_ctx = &think;
+
+        CHECK(realmrun_ai_take_turn(g, 1, &ai, &g->rng, &rep) == REALMRUN_OK);
+        CHECK(think.calls > 0);
+        CHECK(rep.aborted == 1);
+        CHECK(rep.production_selected == 0);
+        CHECK(g->cities.cities[0].selected == -1);
+
+        abort_flag = 0;
+        think.calls = 0;
+        think.abort_flag = NULL;
+        CHECK(realmrun_ai_take_turn(g, 1, &ai, &g->rng, &rep) == REALMRUN_OK);
+        CHECK(think.calls > 0);
+        CHECK(rep.aborted == 0);
+        CHECK(rep.production_selected == 1);
+
+        realmrun_game_free(g);
+        free(g);
+        realmrun_scenario_close(scn);
+    }
+    cleanup_fixture(dir);
+}
+
 /* NULL-safety + argument validation. */
 static void test_null_safety(void)
 {
@@ -2461,6 +2513,7 @@ int main(void)
     test_parity_single_enemy_war_partition();
     test_empty_side_noop();
     test_scratch_too_small();
+    test_think_callback();
     test_null_safety();
     TEST_EXIT();
 }

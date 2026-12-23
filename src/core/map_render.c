@@ -469,11 +469,11 @@ void realmrun_map_render_clipped(realmrun_map_view *v, const realmrun_map_scene 
         v->dirty = 0;
         return;
     }
-
     t.x1 = (int)x1;
     t.y1 = (int)y1;
     t.x0_view = dst_x;
     t.y0_view = dst_y;
+
     fb_fill(&t, t.x0, t.y0, t.x1 - t.x0, t.y1 - t.y0, v->bg_color);
 
     /* Visible tile range. */
@@ -813,4 +813,98 @@ int realmrun_map_minimap_pick(const realmrun_minimap_cfg *cfg, const realmrun_ma
     if (tx) *tx = ttx;
     if (ty) *ty = tty;
     return 1;
+}
+
+/* Insert a clipped rectangle, combining touching regions and bounding overflow. */
+static void anim_add_rect(realmrun_rect *r, int *n, int cap, int vw, int vh,
+                          int64_t x, int64_t y, int64_t w, int64_t h)
+{
+    int64_t x1 = x + w, y1 = y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x1 > vw) x1 = vw;
+    if (y1 > vh) y1 = vh;
+    if (x1 <= x || y1 <= y) return;
+    for (int i = 0; i < *n;) {
+        if (x <= (int64_t)r[i].x + r[i].w && x1 >= r[i].x &&
+            y <= (int64_t)r[i].y + r[i].h && y1 >= r[i].y) {
+            if (r[i].x < x) x = r[i].x;
+            if (r[i].y < y) y = r[i].y;
+            if ((int64_t)r[i].x + r[i].w > x1) x1 = (int64_t)r[i].x + r[i].w;
+            if ((int64_t)r[i].y + r[i].h > y1) y1 = (int64_t)r[i].y + r[i].h;
+            r[i] = r[--*n];
+            i = 0;
+        } else i++;
+    }
+    if (*n == cap) {
+        /* Union all regions on overflow; subsequent insertions still coalesce. */
+        for (int i = 0; i < *n; i++) {
+            if (r[i].x < x) x = r[i].x;
+            if (r[i].y < y) y = r[i].y;
+            if ((int64_t)r[i].x + r[i].w > x1) x1 = (int64_t)r[i].x + r[i].w;
+            if ((int64_t)r[i].y + r[i].h > y1) y1 = (int64_t)r[i].y + r[i].h;
+        }
+        *n = 0;
+    }
+    r[(*n)++] = (realmrun_rect){(int)x, (int)y, (int)(x1 - x), (int)(y1 - y)};
+}
+
+int realmrun_map_render_anim_bounds(const realmrun_map_view *v, const realmrun_map_scene *scene,
+                                    realmrun_rect *out_rects, int max_rects)
+{
+    if (!v || !scene || !scene->map || !out_rects || max_rects <= 0 ||
+        v->view_w <= 0 || v->view_h <= 0 || v->tile_px < 16 ||
+        !scene->sprites || !scene->sprites->any_loaded) return 0;
+    const realmrun_map *map = scene->map;
+    const realmrun_map_sprites *sp = scene->sprites;
+    long t = v->tile_px;
+    int n = 0;
+    int64_t x0 = tile_floor(v->scroll_x, t), y0 = tile_floor(v->scroll_y, t);
+    int64_t x1 = tile_floor((int64_t)v->scroll_x + v->view_w - 1, t);
+    int64_t y1 = tile_floor((int64_t)v->scroll_y + v->view_h - 1, t);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= map->width) x1 = (int64_t)map->width - 1;
+    if (y1 >= map->height) y1 = (int64_t)map->height - 1;
+    for (int64_t y = y0; y <= y1; y++) for (int64_t x = x0; x <= x1; x++) {
+        const uint8_t *cell = realmrun_map_cell(map, (unsigned)x, (unsigned)y);
+        if (!cell) continue;
+        unsigned slot = rd_u16le(cell) & 31u;
+        if (slot < REALMRUN_TERRCOL_RECORDS && sp->have_terrain[slot]) {
+            const realmrun_pcx *p = &sp->terrain[slot];
+            if (p->width >= 384 && p->width < 864 && p->height >= 768)
+                anim_add_rect(out_rects, &n, max_rects, v->view_w, v->view_h,
+                              x * t - v->scroll_x, y * t - v->scroll_y, t, t);
+        }
+    }
+    if (scene->cities) {
+        unsigned count = scene->live_cities ? (unsigned)scene->live_cities->count :
+                         (scene->cities->records ? scene->cities->count : 0);
+        for (unsigned i = 0; i < count; i++) {
+            unsigned x, y, style, level; int owner, razed = 0;
+            if (scene->live_cities) {
+                const realmrun_city *c = &scene->live_cities->cities[i];
+                x = c->x; y = c->y; style = c->style; level = c->level;
+                owner = c->side; razed = c->razed;
+            } else {
+                const uint8_t *rec = scene->cities->records + (size_t)i * scene->cities->stride;
+                x = rd_u16le(rec + scene->cities->x_off);
+                y = rd_u16le(rec + scene->cities->y_off);
+                style = rec[REALMRUN_CITY_OFF_STYLE]; level = rec[REALMRUN_CITY_OFF_LEVEL];
+                owner = rec[REALMRUN_CITY_OFF_OWNER];
+            }
+            if (razed || level < 1 || owner < 1 || owner > 8) continue;
+            if (style >= 4) style = 0;
+            if (!sp->have_city[style]) {
+                for (unsigned j = 0; j < 4; j++) if (sp->have_city[j]) { style = j; break; }
+            }
+            if (!sp->have_city[style] || sp->city_styles[style].width < 630 ||
+                sp->city_styles[style].height < 450) continue;
+            anim_add_rect(out_rects, &n, max_rects, v->view_w, v->view_h,
+                          (int64_t)x * t - v->scroll_x - 18 * t / 48,
+                          (int64_t)y * t - v->scroll_y + 52 * t / 48,
+                          40 * t / 48, 30 * t / 48);
+        }
+    }
+    return n;
 }

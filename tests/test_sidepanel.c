@@ -813,7 +813,7 @@ static void setup_panel_draw(void)
         for (int is_right = 0; is_right < 2; ++is_right) {
             for (int j = 0; j < count + 2 * GUARD; ++j) mem[j] = canary;
             rendered_count = 0;
-            rr_sidepanel_draw_setup(mem + GUARD, w, H, is_right, "Sharp", "v1.8.0");
+            rr_sidepanel_draw_setup(mem + GUARD, w, H, is_right, "Sharp", "v1.9.0");
             for (int j = 0; j < GUARD; ++j) {
                 TEST_CHECK(mem[j] == canary);
                 TEST_CHECK(mem[GUARD + count + j] == canary);
@@ -835,10 +835,10 @@ static void setup_panel_draw(void)
                 TEST_CHECK(!strcmp(rendered[0], "WARLORDS"));
                 TEST_CHECK(!strcmp(rendered[1], "III"));
                 TEST_CHECK(!strcmp(rendered[2], "realmrun"));
-                TEST_CHECK(!strcmp(rendered[3], "v1.8.0"));
+                TEST_CHECK(!strcmp(rendered[3], "v1.9.0"));
             } else {
                 TEST_CHECK(!strcmp(rendered[0], "WARLORDS III"));
-                TEST_CHECK(!strcmp(rendered[1], w == 84 ? "realmrun" : "realmrun v1.8.0"));
+                TEST_CHECK(!strcmp(rendered[1], w == 84 ? "realmrun" : "realmrun v1.9.0"));
             }
         }
         free(mem);
@@ -855,7 +855,7 @@ static void narrow_controls(void)
         for (int setup = 0; setup < 2; ++setup) {
             rendered_count = 0;
             if (setup)
-                rr_sidepanel_draw_setup(pixels, w, H, 0, "Sharp", "v1.8.0");
+                rr_sidepanel_draw_setup(pixels, w, H, 0, "Sharp", "v1.9.0");
             else
                 rr_sidepanel_draw_units(pixels, w, H, NULL, -1, -1, NULL, NULL, NULL, NULL);
 
@@ -864,7 +864,7 @@ static void narrow_controls(void)
                     TEST_CHECK(rendered_count == 8);
                     for (int j = 2; j < rendered_count; ++j)
                         TEST_CHECK(!strchr(rendered[j], '~'));
-                    const char *body[] = {"realmr", "un", "v1.8.0", "64-bit", "SDL2", "Port"};
+                    const char *body[] = {"realmr", "un", "v1.9.0", "64-bit", "SDL2", "Port"};
                     for (int j = 0; j < 6; ++j) TEST_CHECK(!strcmp(rendered[j + 2], body[j]));
                 } else {
                     TEST_CHECK(rendered_count == 4);
@@ -905,7 +905,7 @@ static void narrow_controls(void)
     }
 
     rendered_count = 0;
-    rr_sidepanel_draw_setup(pixels, 50, H, 1, "Linear Smooth", "v1.8.0");
+    rr_sidepanel_draw_setup(pixels, 50, H, 1, "Linear Smooth", "v1.9.0");
     TEST_CHECK(rendered_count == 8);
     for (int j = 1; j < 8; ++j) TEST_CHECK(!strchr(rendered[j], '~'));
     const char *body[] = {"Mode:", "Linear", "Smooth", "Panels", "ON", "4:3:", "Off"};

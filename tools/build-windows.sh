@@ -6,7 +6,7 @@ usage() {
     printf '%s\n' 'Usage: tools/build-windows.sh [--version V] [--out DIR]'
 }
 
-ver=1.8.0
+ver=1.9.0
 out=dist-win64
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -45,7 +45,7 @@ for tool in "$cc" "$cxx" "$strip" "$objdump" cmake ninja makensis zip curl tar s
     }
 done
 
-export TMPDIR=/tmp
+export TMPDIR="${TMPDIR:-/tmp}"
 deps="${REALMRUN_WIN64_DEPS:-$PWD/build/win64-deps}"
 while [ "$deps" != / ] && [ "${deps%/}" != "$deps" ]; do
     deps=${deps%/}

@@ -3161,6 +3161,12 @@ static int ai_probe_perimeter(realmrun_game *g, int side, int stack_idx,
     return 0;
 }
 
+static void ai_think_tick(const realmrun_ai_config *cfg)
+{
+    if (cfg && cfg->on_think)
+        cfg->on_think(cfg->on_think_ctx);
+}
+
 static int ai_aborted(const realmrun_ai_config *cfg) { return cfg && cfg->abort_flag && *cfg->abort_flag != 0; }
 
 realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
@@ -3211,6 +3217,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
 
     if (!g->sides[side].active) return REALMRUN_OK;
 
+    ai_think_tick(cfg);
     if (ai_aborted(cfg)) goto ai_done;
 
     /* 1) Production: a cheapest/strongest order for every idle owned city. */
@@ -3317,6 +3324,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
 
     realmrun_point path[REALMRUN_AI_MAX_PATH];
     for (int i = 0; i < REALMRUN_STACK_POOL; i++) {
+        ai_think_tick(cfg);
         if (ai_aborted(cfg)) goto ai_done;
         int counted = 0; /* stacks_moved counted at most once per stack-turn */
         int stack_neutral = -1;
@@ -3331,6 +3339,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
         memset(bumped_cities, 0, sizeof(bumped_cities));
         int max_hops = tactical ? 3 : 1;
         for (int hop = 0; hop < max_hops; hop++) {
+            ai_think_tick(cfg);
             if (ai_aborted(cfg)) goto ai_done;
             realmrun_stack *s = realmrun_stack_at(&g->stacks, i);
             if (!s || s->side != side) break;
@@ -3734,6 +3743,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
                             } else if (tgt_is_neutral && atk_city_idx == tgt) {
                                 ai_record_neutral_acted(&neutral_acted, neutral_claimed, &neutral_tasks, tgt);
                             }
+                            ai_think_tick(cfg);
                             if (ai_aborted(cfg)) goto ai_done;
                         }
                     }
@@ -3792,6 +3802,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
                             if (s && s->used && s->side == side)
                                 realmrun_fog_reveal(&g->fog, side, s->x, s->y,
                                                     realmrun_game_stack_sight(g, s));
+                            ai_think_tick(cfg);
                             if (ai_aborted(cfg)) goto ai_done;
                         }
                     }
@@ -3989,6 +4000,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
                                                                     w->x, w->y, use_slot0))
                                             w->move_type = REALMRUN_MOVE_LAND;
                                     }
+                                    ai_think_tick(cfg);
                                     if (ai_aborted(cfg)) goto ai_done;
                                 }
                             }
@@ -4078,6 +4090,7 @@ realmrun_err realmrun_ai_take_turn(realmrun_game *g, int side,
                                 if (s && s->used && s->side == side)
                                     realmrun_fog_reveal(&g->fog, side, s->x, s->y,
                                                         realmrun_game_stack_sight(g, s));
+                                ai_think_tick(cfg);
                                 if (ai_aborted(cfg)) goto ai_done;
                             }
                         }
