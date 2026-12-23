@@ -33,9 +33,12 @@ typedef struct realmrun_sdl_audio {
     int               unfocused;
     realmrun_mixer    mixer;
     realmrun_music    music;
+    realmrun_music    fadeout_music;
+    int               fadeout_active;
     realmrun_movie_audio movie;   /* movie sink -> music slot (T-M2-04/05) */
     const realmrun_vfs *vfs;      /* for music track lookup; may be NULL */
     int16_t           music_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
+    int16_t           fadeout_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
     int16_t           movie_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
 } realmrun_sdl_audio;
 
@@ -48,6 +51,9 @@ realmrun_err realmrun_sdl_audio_open(realmrun_sdl_audio *a, const realmrun_vfs *
                                      uint32_t rate, int voices);
 
 void realmrun_sdl_audio_close(realmrun_sdl_audio *a);
+
+/* Reap a finished fadeout decoder on the main thread. */
+void realmrun_sdl_audio_pump(realmrun_sdl_audio *a);
 
 /* Thread-safe (locks the device) sfx trigger; returns the mixer voice handle
  * or -1. `snd` and its PCM must outlive playback. */

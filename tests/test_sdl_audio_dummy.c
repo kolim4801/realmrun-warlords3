@@ -24,6 +24,15 @@ int main(void)
         return 77;
     CHECK(a.dev != 0);
     CHECK(realmrun_sdl_audio_play_music(&a, 1, 1) == REALMRUN_E_NOT_FOUND);
+    realmrun_sdl_audio_pump(&a);
+    CHECK(a.fadeout_active == 0);
+    SDL_LockAudioDevice(a.dev);
+    a.fadeout_active = 1;
+    a.fadeout_music.playing = 0;
+    SDL_UnlockAudioDevice(a.dev);
+    realmrun_sdl_audio_pump(&a);
+    CHECK(a.fadeout_active == 0);
+    realmrun_sdl_audio_stop_music(&a);
 
     /* A playable mono 16-bit sound (the format realmrun_sound_from_wav
      * accepts): one full second of PCM, so the parallel audio callback cannot

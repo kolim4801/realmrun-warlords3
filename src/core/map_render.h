@@ -205,6 +205,11 @@ int realmrun_map_view_dirty(const realmrun_map_view *v, int dst_x, int dst_y, re
 void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
                          uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y);
 
+/* Further restricts drawing to the supplied rectangle in framebuffer coordinates. */
+void realmrun_map_render_clipped(realmrun_map_view *v, const realmrun_map_scene *scene,
+                                 uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y,
+                                 int clip_x, int clip_y, int clip_w, int clip_h);
+
 /* ------------------------------------------------------------------ */
 /* Minimap: STRAT_L/S blit or terrain-class synthesis + viewport rect.  */
 /* ------------------------------------------------------------------ */

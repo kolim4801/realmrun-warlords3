@@ -56,7 +56,12 @@ static void make_fixture(char *dir_out, unsigned W, unsigned H, unsigned stride,
                          const city_spec *cities, int ncities,
                          const int *active, int nactive)
 {
-    char tmpl[] = "/tmp/realmrun-hud-XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    char tmpl[1024];
+    int len = snprintf(tmpl, sizeof(tmpl), "%s/realmrun-hud-XXXXXX",
+                       tmpdir && *tmpdir ? tmpdir : "/tmp");
+    CHECK(len > 0 && (size_t)len < sizeof(tmpl));
+    if (len <= 0 || (size_t)len >= sizeof(tmpl)) exit(2);
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
     if (!dir) exit(2);
@@ -422,6 +427,20 @@ static void test_stacks_fog_and_selection(realmrun_frontend_session *fs)
             CHECK(count_color_in_rect(fb, W, mx2 + 2, my2 + 3, ms - 4, 1, hud.ink) == 4);
             CHECK(count_color_in_rect(fb, W, mx2 + 2, my2 + 6, ms - 4, 1, hud.ink) == 0);
         }
+
+        int inset = tp < 16u ? 1 : 2;
+        int mx0 = px0 + inset, my0 = py0 + inset;
+        CHECK(fb[my0 * W + mx0] == hud.frame);
+        hud.march_interp_active = 1;
+        hud.march_interp_stack = 0;
+        hud.march_interp_ox = 3;
+        hud.march_interp_oy = -2;
+        memset(fb, 99, (size_t)W * H);
+        realmrun_hud_render(&hud, fs, fb, W, H, W);
+        CHECK(fb[(my0 - 2) * W + mx0 + 3] == hud.frame);
+        CHECK(fb[my0 * W + mx0] == 99);
+        CHECK(count_color_in_rect(fb, W, px2, py2, (int)tp, (int)tp, hud.side_colour[2]) > 0);
+        hud.march_interp_active = 0;
     }
 
     /* Viewport culling: scroll so tile (2, 3) is off-screen to the left/top;
@@ -433,6 +452,19 @@ static void test_stacks_fog_and_selection(realmrun_frontend_session *fs)
     realmrun_hud_render(&hud, fs, fb, W, H, W);
     CHECK(count_color_in_rect(fb, W, 0, 20, W, H - 20, hud.side_colour[1]) == 0);
     fs->view.scroll_x = 0;
+
+    /* A destination tile outside the viewport can still draw a clipped marker. */
+    int view_w = fs->view.view_w;
+    fs->view.view_w = 32;
+    hud.march_interp_active = 1;
+    hud.march_interp_ox = -8;
+    hud.march_interp_oy = 0;
+    memset(fb, 99, (size_t)W * H);
+    realmrun_hud_render(&hud, fs, fb, W, H, W);
+    CHECK(fb[51 * W + 31] == hud.side_colour[1]);
+    CHECK(fb[51 * W + 32] == 99);
+    hud.march_interp_active = 0;
+    fs->view.view_w = view_w;
 
     /* Selected-stack highlight & dirty-rect emission: */
     realmrun_redraw_region reg;
@@ -1485,6 +1517,30 @@ static void test_path_and_cursor_overlay(realmrun_frontend_session *fs)
     memset(fb, 0, sizeof(fb));
     realmrun_hud_render(&hud, fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
     CHECK(fb[140 * REALMRUN_HUD_FB_W + 220] == 41);
+
+    int sx, sy, hx, hy;
+    realmrun_hud_cursor_geom(REALMRUN_HUD_CURSOR_HAND, 0, &sx, &sy, &hx, &hy);
+    CHECK(sx == 0 && sy == 25 && hx == 6 && hy == 0);
+    realmrun_hud_cursor_geom(REALMRUN_HUD_CURSOR_BOOTS, 2, &sx, &sy, &hx, &hy);
+    CHECK(sx == 64 && sy == 50 && hx == 12 && hy == 12);
+    realmrun_hud_cursor_geom(REALMRUN_HUD_CURSOR_ARROW, 0, &sx, &sy, &hx, &hy);
+    CHECK(sx == 0 && sy == 0 && hx == 0 && hy == 0);
+    realmrun_hud_cursor_geom(REALMRUN_HUD_CURSOR_HAND, 0, NULL, NULL, &hx, NULL);
+    CHECK(hx == 6);
+
+    hud.cursor_skip_software = 1;
+    memset(fb, 99, sizeof(fb));
+    realmrun_hud_render(&hud, fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
+    CHECK(fb[140 * REALMRUN_HUD_FB_W + 220] == 99);
+
+    hud.cursors_art = NULL;
+    hud.cursor_skip_software = 0;
+    realmrun_hud_render(&hud, fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
+    CHECK(fb[140 * REALMRUN_HUD_FB_W + 220] == (hud.gold_idx ? hud.gold_idx : hud.ink));
+    hud.cursor_skip_software = 1;
+    memset(fb, 99, sizeof(fb));
+    realmrun_hud_render(&hud, fs, fb, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H, REALMRUN_HUD_FB_W);
+    CHECK(fb[140 * REALMRUN_HUD_FB_W + 220] == 99);
 }
 
 static void test_hero_satchel_and_ground_items(const char *dir)
@@ -2010,6 +2066,16 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
     CHECK(opt.w3cp_tweaks == 1);
 
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    CHECK(hud.dialog.selected_slot == 9);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.smooth_motion == 0);
+
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    CHECK(hud.dialog.selected_slot == 10);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.vsync == 0);
+
     uint8_t fb[REALMRUN_HUD_FB_W * REALMRUN_HUD_FB_H];
     int tab_y = REALMRUN_HUD_DLG_MED_Y + 42;
     int tab_x = REALMRUN_HUD_DLG_MED_X + 34;
@@ -2021,8 +2087,6 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(res == REALMRUN_HUD_RES_REDRAW);
     CHECK(hud.dialog.options_page == 1);
     CHECK(hud.dialog.selected_slot == REALMRUN_HUD_OPT_AUDIO_ROWS - 1);
-    for (int i = REALMRUN_HUD_OPT_AUDIO_ROWS - 1; i < REALMRUN_HUD_OPT_ROW_COUNT - 1; i++)
-        CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
     for (int row = 0; row < REALMRUN_HUD_OPT_ROW_COUNT - 2; row++) {
         CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
         CHECK(hud.dialog.selected_slot == row);
@@ -2060,6 +2124,7 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(hud.dialog.selected_button == 0);
     CHECK(opt.master_vol == 100 && opt.show_grid == 0 && opt.show_arrows == 1 &&
           opt.w3cp_core == 1 && opt.w3cp_tweaks == 0);
+    CHECK(opt.smooth_motion == 1 && opt.vsync == 1);
 
     /* Save & Done button (selected_button == 0) closes the dialog cleanly. */
     hud.dialog.selected_button = 0;

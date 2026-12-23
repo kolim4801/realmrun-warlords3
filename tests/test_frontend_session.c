@@ -1909,6 +1909,126 @@ static void test_allied_fog_survives_turn_handoff(const realmrun_frontend_opts *
     cleanup_fixture(dir);
 }
 
+static void check_terrain_cache_render(realmrun_frontend_session *fs, int dst_x, int dst_y)
+{
+    enum { FB_W = 80, FB_H = 67 };
+    uint8_t cached[FB_W * FB_H], direct[FB_W * FB_H];
+    memset(cached, 255, sizeof(cached));
+    memset(direct, 255, sizeof(direct));
+    realmrun_map_view view = fs->view;
+    realmrun_map_render(&view, &fs->scene, direct, FB_W, FB_H, dst_x, dst_y);
+    realmrun_frontend_session_render_at(fs, cached, FB_W, FB_H, dst_x, dst_y);
+    CHECK(memcmp(cached, direct, sizeof(cached)) == 0);
+    CHECK(fs->view.dirty == 0);
+}
+
+static void test_terrain_scroll_cache(void)
+{
+    enum { MAP_W = 8, MAP_H = 8, VIEW_W = 67, VIEW_H = 57, CITY_W = 630, CITY_H = 450 };
+    uint8_t cells[MAP_W * MAP_H * REALMRUN_MAP_CELL] = {0};
+    uint8_t ramp[REALMRUN_TERRCOL_SIZE] = {0};
+    realmrun_frontend_session *fs = calloc(1, sizeof(*fs));
+    realmrun_map_sprites *sprites = calloc(1, sizeof(*sprites));
+    uint8_t *city_pixels = malloc(CITY_W * CITY_H);
+    CHECK(fs && sprites && city_pixels);
+    if (!fs || !sprites || !city_pixels) {
+        free(fs);
+        free(sprites);
+        free(city_pixels);
+        return;
+    }
+
+    for (unsigned y = 0; y < MAP_H; y++) {
+        for (unsigned x = 0; x < MAP_W; x++) {
+            uint8_t *cell = cells + (y * MAP_W + x) * REALMRUN_MAP_CELL;
+            cell[REALMRUN_CELL_AREA] = (uint8_t)(x + 2 * y + 1);
+            cell[REALMRUN_CELL_GRAPHIC] = (uint8_t)(2 * x + y);
+        }
+    }
+    for (unsigned i = 0; i < REALMRUN_TERRCOL_RECORDS * REALMRUN_TERRCOL_RAMP; i++) {
+        size_t off = REALMRUN_TERRCOL_HEADER + (i / REALMRUN_TERRCOL_RAMP) *
+                     REALMRUN_TERRCOL_STRIDE + 2 * (i % REALMRUN_TERRCOL_RAMP);
+        put_u16le(ramp, off, (uint16_t)(16 + i));
+    }
+    realmrun_map map = {
+        .width = MAP_W, .height = MAP_H, .row_stride = MAP_W, .log2_stride = 3,
+        .padded_tiles = MAP_W * MAP_H, .cells = cells, .cell_bytes = sizeof(cells)
+    };
+    realmrun_terrcol terrcol;
+    CHECK(realmrun_terrcol_parse(ramp, sizeof(ramp), &terrcol) == REALMRUN_OK);
+
+    /* A synthetic city sheet whose flag and roof pixels vary by owner and tick. */
+    for (unsigned y = 0; y < CITY_H; y++)
+        for (unsigned x = 0; x < CITY_W; x++)
+            city_pixels[y * CITY_W + x] = (uint8_t)(24 + (x + 3 * y) % 180);
+    for (unsigned i = 0; i < 256; i++)
+        sprites->city_lut[0][i] = (uint8_t)i;
+    sprites->city_styles[0] = (realmrun_pcx){ .width = CITY_W, .height = CITY_H,
+                                             .pixels = city_pixels };
+    sprites->any_loaded = sprites->have_city[0] = 1;
+
+    realmrun_placement_table placements = {0};
+    realmrun_city_table cities = { .count = 1, .cities = {{ .x = 2, .y = 2,
+                                                           .side = 1, .level = 1 }} };
+    fs->scene = (realmrun_map_scene){
+        .map = &map, .terrcol = &terrcol, .sprites = sprites,
+        .cities = &placements, .live_cities = &cities
+    };
+    fs->opened = 1;
+    realmrun_map_view_init(&fs->view, VIEW_W, VIEW_H, 24);
+    CHECK(realmrun_map_view_scroll_by(&fs->view, &map, 30, 27));
+    check_terrain_cache_render(fs, 0, 0); /* no buffer before set_viewport */
+    CHECK(fs->terrain_cache == NULL);
+    realmrun_frontend_session_set_viewport(fs, VIEW_W, VIEW_H);
+    CHECK(fs->terrain_cache && fs->terrain_cache_cap == VIEW_W * VIEW_H);
+    check_terrain_cache_render(fs, 0, 0);
+    CHECK(fs->tc_valid);
+    check_terrain_cache_render(fs, 0, 0);
+    cells[(2 * MAP_W + 2) * REALMRUN_MAP_CELL + REALMRUN_CELL_GRAPHIC] ^= 7;
+    realmrun_frontend_session_invalidate_terrain(fs);
+    check_terrain_cache_render(fs, 0, 0);
+    cells[(2 * MAP_W + 2) * REALMRUN_MAP_CELL + REALMRUN_CELL_GRAPHIC] ^= 3;
+    fs->view.dirty = 1;
+    check_terrain_cache_render(fs, 0, 0);
+
+    const int moves[][2] = {
+        {7, 0}, {-7, 0}, {0, 11}, {0, -11},
+        {5, 9}, {-5, -9}, {4, -6}, {-4, 6}, {VIEW_W, 0}, {-VIEW_W, 0}
+    };
+    for (size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); i++) {
+        CHECK(realmrun_map_view_scroll_by(&fs->view, &map, moves[i][0], moves[i][1]));
+        check_terrain_cache_render(fs, 0, 0);
+        CHECK(fs->tc_scroll_x == fs->view.scroll_x && fs->tc_scroll_y == fs->view.scroll_y);
+    }
+    CHECK(realmrun_map_view_set_zoom(&fs->view, &map, 27));
+    check_terrain_cache_render(fs, 0, 0);
+    fs->view.anim_tick++;
+    check_terrain_cache_render(fs, 0, 0);
+    fs->view.shade_areas = 1;
+    check_terrain_cache_render(fs, 0, 0);
+    cities.cities[0].side = 2;
+    check_terrain_cache_render(fs, 0, 0);
+    cities.cities[0].razed = 1;
+    check_terrain_cache_render(fs, 0, 0);
+    check_terrain_cache_render(fs, -12, -9);
+    check_terrain_cache_render(fs, 27, 21);
+    check_terrain_cache_render(fs, INT_MAX, INT_MIN);
+
+    realmrun_frontend_session_set_viewport(fs, VIEW_W - 1, VIEW_H - 1);
+    CHECK(!fs->tc_valid);
+    check_terrain_cache_render(fs, -5, 8);
+    realmrun_frontend_session_set_viewport(fs, 4096, 1025);
+    CHECK(!fs->tc_valid && fs->terrain_cache_cap == VIEW_W * VIEW_H);
+    check_terrain_cache_render(fs, 0, 0);
+    CHECK(!fs->tc_valid);
+
+    realmrun_frontend_session_close(fs);
+    CHECK(fs->terrain_cache == NULL);
+    free(fs);
+    free(city_pixels);
+    free(sprites);
+}
+
 int main(void)
 {
     char dir[1024];
@@ -1940,6 +2060,7 @@ int main(void)
     test_site_state_roundtrip(&opts, savea);
     test_portal_destination(&opts);
     test_allied_fog_survives_turn_handoff(&opts);
+    test_terrain_scroll_cache();
 
     cleanup_fixture(dir);
     TEST_EXIT();

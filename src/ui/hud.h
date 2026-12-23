@@ -212,7 +212,7 @@ typedef enum {
 } realmrun_hud_modal_kind;
 
 #define REALMRUN_HUD_OPT_ROW_COUNT 11
-#define REALMRUN_HUD_OPT_AUDIO_ROWS 9
+#define REALMRUN_HUD_OPT_AUDIO_ROWS 11
 #define REALMRUN_HUD_OPT_ROW_Y 64
 #define REALMRUN_HUD_OPT_ROW_H 20
 #define REALMRUN_HUD_OPT_PAGE_COUNT 2
@@ -539,6 +539,11 @@ typedef struct {
     int      cursor_y;
     uint8_t  cursor_kind;
     uint8_t  cursor_anim;
+    int      cursor_skip_software; /* 1 => GPU renderer draws cursor overlay */
+    int      march_interp_active;  /* 1 => apply pixel offset to march_interp_stack */
+    int      march_interp_stack;   /* stack pool index for sub-tile interpolation */
+    int      march_interp_ox;      /* pixel X offset from destination tile */
+    int      march_interp_oy;      /* pixel Y offset from destination tile */
     char hover_tooltip[160];
     int hover_x;
     int hover_y;
@@ -615,6 +620,10 @@ void realmrun_hud_open_help(realmrun_hud_view_model *hud);
 
 /* Enable or disable spell target mode. */
 void realmrun_hud_set_spell_target_mode(realmrun_hud_view_model *hud, int enabled);
+
+void realmrun_hud_cursor_geom(uint8_t cursor_kind, uint8_t cursor_anim,
+                              int *out_cell_x, int *out_cell_y,
+                              int *out_hx, int *out_hy);
 
 /* Render HUD overlays (visible stack markers over the map viewport, top 640x20
  * strip, and active modal dialog) into the 8bpp indexed framebuffer.

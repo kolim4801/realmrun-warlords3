@@ -40,6 +40,8 @@ void realmrun_options_default(realmrun_options *o)
     o->win_maximized = 0;
     o->display_mode = REALMRUN_DISPLAY_CRT;
     o->side_panels = 1;
+    o->vsync = 1;
+    o->smooth_motion = 1;
 }
 
 static int clamp_i(int v, int lo, int hi)
@@ -73,6 +75,8 @@ void realmrun_options_clamp(realmrun_options *o)
     o->win_maximized = clamp_i(o->win_maximized, 0, 1);
     o->display_mode = clamp_i(o->display_mode, 0, REALMRUN_DISPLAY_COUNT - 1);
     o->side_panels = clamp_i(o->side_panels, 0, 1);
+    o->vsync = clamp_i(o->vsync, 0, 1);
+    o->smooth_motion = clamp_i(o->smooth_motion, 0, 1);
     /* Keep the preset consistent with the explicit scale / CRT switches (the F10 rows
      * and old config files change those directly). */
     if (o->crt_scanlines) {
@@ -197,6 +201,8 @@ realmrun_err realmrun_options_load(realmrun_options *o, const char *path)
         else if (strcmp(key, "win_maximized") == 0) o->win_maximized = iv;
         else if (strcmp(key, "display_mode") == 0) { o->display_mode = iv; saw_display_mode = 1; }
         else if (strcmp(key, "side_panels") == 0) o->side_panels = iv;
+        else if (strcmp(key, "vsync") == 0) o->vsync = iv;
+        else if (strcmp(key, "smooth_motion") == 0) o->smooth_motion = iv;
     }
     fclose(f);
     if (!saw_display_mode) {
@@ -265,12 +271,15 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "win_h = %d\n"
         "win_maximized = %d\n"
         "display_mode = %d\n"
-        "side_panels = %d\n",
+        "side_panels = %d\n"
+        "vsync = %d\n"
+        "smooth_motion = %d\n",
         c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
-        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels) < 0;
+        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels,
+        c.vsync, c.smooth_motion) < 0;
     if (fclose(f) != 0) bad = 1;
     if (bad || rename(tmp, path) != 0) {
         (void)unlink(tmp);
@@ -280,7 +289,7 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
     (void)rr_mkdir_tree(path, 0755, 0);
 
 #define RR_OPTIONS_EOL "\r\n"
-    char buf[1024];
+    char buf[1536];
     int len = snprintf(
         buf, sizeof buf,
         "# realmrun preferences" RR_OPTIONS_EOL
@@ -306,12 +315,15 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "win_h = %d" RR_OPTIONS_EOL
         "win_maximized = %d" RR_OPTIONS_EOL
         "display_mode = %d" RR_OPTIONS_EOL
-        "side_panels = %d" RR_OPTIONS_EOL,
+        "side_panels = %d" RR_OPTIONS_EOL
+        "vsync = %d" RR_OPTIONS_EOL
+        "smooth_motion = %d" RR_OPTIONS_EOL,
         c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
-        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels);
+        c.win_w, c.win_h, c.win_maximized, c.display_mode, c.side_panels,
+        c.vsync, c.smooth_motion);
 #undef RR_OPTIONS_EOL
     if (len < 0 || (size_t)len >= sizeof buf) return REALMRUN_E_IO;
     if (realmrun_write_file_atomic(path, buf, (size_t)len) != 0)

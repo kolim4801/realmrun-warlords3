@@ -21,6 +21,7 @@
 
 #define FRONTEND_DEFAULT_TILE 8u
 #define FRONTEND_SPRITE_TILE  48u
+#define REALMRUN_TERRAIN_CACHE_MAX (4u * 1024u * 1024u)
 
 /* RRSV section 9 codec (defined near realmrun_frontend_session_save_file,
  * below): pure validation of the frontend layer's persisted runtime state,
@@ -1692,6 +1693,7 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
                                                         &fs->codepatch, fe,
                                                         REALMRUN_SAVEGAME_MAX_FRONTEND,
                                                         &fe_len, &has_fe);
+                realmrun_frontend_session_invalidate_terrain(fs);
                 if (e == REALMRUN_OK && has_fe) {
                     frontend_blob_apply(fs, fe, fe_len); /* pre-validated */
                     fe_restored = 1;
@@ -1880,7 +1882,33 @@ void realmrun_frontend_session_close(realmrun_frontend_session *fs)
     free(fs->gamedata);
     if (fs->data_vfs) realmrun_vfs_close(fs->data_vfs);
     free(fs->scratch.buf);
+    free(fs->terrain_cache);
     memset(fs, 0, sizeof(*fs));
+}
+
+static void tc_ensure_buffer(realmrun_frontend_session *fs, int view_w, int view_h)
+{
+    if (view_w != fs->tc_w || view_h != fs->tc_h)
+        fs->tc_valid = 0;
+    if (view_w <= 0 || view_h <= 0 ||
+        (size_t)view_w > REALMRUN_TERRAIN_CACHE_MAX / (size_t)view_h)
+        return;
+
+    size_t need = (size_t)view_w * (size_t)view_h;
+    if (need > fs->terrain_cache_cap) {
+        uint8_t *buf = realloc(fs->terrain_cache, need);
+        if (!buf) {
+            fs->tc_valid = 0;
+            return;
+        }
+        fs->terrain_cache = buf;
+        fs->terrain_cache_cap = need;
+    }
+}
+
+void realmrun_frontend_session_invalidate_terrain(realmrun_frontend_session *fs)
+{
+    if (fs) fs->tc_valid = 0;
 }
 
 void realmrun_frontend_session_set_viewport(realmrun_frontend_session *fs,
@@ -1900,6 +1928,128 @@ void realmrun_frontend_session_set_viewport(realmrun_frontend_session *fs,
         realmrun_map_view_clamp(&fs->view, fs->scene.map);
     }
     fs->view.dirty = 1;
+    realmrun_frontend_session_invalidate_terrain(fs);
+    tc_ensure_buffer(fs, view_w, view_h);
+}
+
+static uint64_t tc_fnv_update(uint64_t h, const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        h ^= w;
+        h *= UINT64_C(1099511628211);
+        p += 8;
+        n -= 8;
+    }
+    while (n--) {
+        h ^= *p++;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t tc_scene_signature(const realmrun_map_view *v, const realmrun_map_scene *sc)
+{
+    const uint8_t colors[] = {
+        v->bg_color, v->fallback_color, v->road_color,
+        v->ruin_color, v->city_color, v->site_color
+    };
+    const uint8_t present[] = {
+        sc->terrcol != NULL, sc->cities != NULL, sc->ruins != NULL, sc->sites != NULL,
+        sc->live_cities != NULL, sc->ruin_search != NULL, sc->site_razed != NULL
+    };
+    const uintptr_t tables[] = {
+        (uintptr_t)sc->terrcol, (uintptr_t)sc->cities,
+        (uintptr_t)sc->ruins, (uintptr_t)sc->sites,
+        sc->cities ? (uintptr_t)sc->cities->records : 0,
+        sc->ruins ? (uintptr_t)sc->ruins->records : 0,
+        sc->sites ? (uintptr_t)sc->sites->records : 0
+    };
+    uint64_t h = tc_fnv_update(UINT64_C(14695981039346656037), colors, sizeof(colors));
+    h = tc_fnv_update(h, present, sizeof(present));
+    h = tc_fnv_update(h, tables, sizeof(tables));
+    h = tc_fnv_update(h, &sc->map->width, sizeof(sc->map->width));
+    h = tc_fnv_update(h, &sc->map->height, sizeof(sc->map->height));
+    h = tc_fnv_update(h, &sc->map->row_stride, sizeof(sc->map->row_stride));
+    uintptr_t cells = (uintptr_t)sc->map->cells;
+    uintptr_t terrcol_data = sc->terrcol ? (uintptr_t)sc->terrcol->data : 0;
+    h = tc_fnv_update(h, &cells, sizeof(cells));
+    h = tc_fnv_update(h, &terrcol_data, sizeof(terrcol_data));
+    h = tc_fnv_update(h, &sc->site_razed_count, sizeof(sc->site_razed_count));
+    const realmrun_placement_table *placements[] = {sc->cities, sc->ruins, sc->sites};
+    for (size_t i = 0; i < sizeof(placements) / sizeof(placements[0]); ++i) {
+        const realmrun_placement_table *p = placements[i];
+        if (!p) continue;
+        h = tc_fnv_update(h, &p->count, sizeof(p->count));
+        h = tc_fnv_update(h, &p->stride, sizeof(p->stride));
+        h = tc_fnv_update(h, &p->x_off, sizeof(p->x_off));
+        h = tc_fnv_update(h, &p->y_off, sizeof(p->y_off));
+    }
+    h = tc_fnv_update(h, &sc->use_slot0, sizeof(sc->use_slot0));
+    if (sc->live_cities) {
+        h = tc_fnv_update(h, &sc->live_cities->count, sizeof(sc->live_cities->count));
+        for (int i = 0; i < sc->live_cities->count && i < REALMRUN_CITY_POOL; i++) {
+            const realmrun_city *c = &sc->live_cities->cities[i];
+            h = tc_fnv_update(h, &c->x, sizeof(c->x));
+            h = tc_fnv_update(h, &c->y, sizeof(c->y));
+            h = tc_fnv_update(h, &c->side, sizeof(c->side));
+            h = tc_fnv_update(h, &c->style, sizeof(c->style));
+            h = tc_fnv_update(h, &c->level, sizeof(c->level));
+            h = tc_fnv_update(h, &c->razed, sizeof(c->razed));
+        }
+    }
+    if (sc->ruin_search)
+        h = tc_fnv_update(h, sc->ruin_search->searched, sizeof(sc->ruin_search->searched));
+    if (sc->site_razed && sc->site_razed_count > 0)
+        h = tc_fnv_update(h, sc->site_razed, sc->site_razed_count);
+    return h;
+}
+
+static void tc_blit_to_fb(const uint8_t *cache, int cw, int ch,
+                          uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y)
+{
+    int x0 = dst_x > 0 ? dst_x : 0;
+    int y0 = dst_y > 0 ? dst_y : 0;
+    int64_t x1 = (int64_t)dst_x + cw;
+    int64_t y1 = (int64_t)dst_y + ch;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *src = cache + (size_t)((int64_t)y - dst_y) * cw +
+                             (size_t)((int64_t)x0 - dst_x);
+        uint8_t *dst = fb + (size_t)y * fb_w + x0;
+        memcpy(dst, src, (size_t)(x1 - x0));
+    }
+}
+
+static void tc_scroll(realmrun_frontend_session *fs, const realmrun_map_scene *sc,
+                      int vw, int vh, int dx, int dy)
+{
+    uint8_t *cache = fs->terrain_cache;
+    int rx = dx < 0 ? -dx : 0;
+    int sx = dx > 0 ? dx : 0;
+    int rw = vw - rx - sx;
+    int y0 = dy < 0 ? -dy : 0;
+    int y1 = dy > 0 ? vh - dy : vh;
+
+    /* Copy bottom-up when moving pixels down to preserve unread source rows. */
+    int y = dy < 0 ? y1 - 1 : y0;
+    int end = dy < 0 ? y0 - 1 : y1;
+    int step = dy < 0 ? -1 : 1;
+    for (; y != end; y += step)
+        memmove(cache + (size_t)y * vw + rx,
+                cache + (size_t)(y + dy) * vw + sx, (size_t)rw);
+
+    if (dx != 0)
+        realmrun_map_render_clipped(&fs->view, sc, cache, vw, vh, 0, 0,
+                                    dx > 0 ? rw : 0, 0, dx > 0 ? dx : -dx, vh);
+    if (dy != 0)
+        realmrun_map_render_clipped(&fs->view, sc, cache, vw, vh, 0, 0,
+                                    rx, dy > 0 ? y1 : 0, rw, dy > 0 ? dy : -dy);
 }
 
 void realmrun_frontend_session_render_at(realmrun_frontend_session *fs,
@@ -1907,13 +2057,51 @@ void realmrun_frontend_session_render_at(realmrun_frontend_session *fs,
                                          int dst_x, int dst_y)
 {
     if (!fs || !fs->opened || !fb || fb_w <= 0 || fb_h <= 0) return;
-    if (realmrun_frontend_session_sprites_hidden(fs)) {
-        realmrun_map_scene sc = fs->scene;
-        sc.cities = NULL; /* hide tactical city sprites while hand-over banner is up */
+    realmrun_map_scene sc = fs->scene;
+    int hidden = realmrun_frontend_session_sprites_hidden(fs);
+    if (hidden) sc.cities = NULL; /* hide tactical city sprites during hand-over */
+
+    int vw = fs->view.view_w, vh = fs->view.view_h;
+    if (!sc.map || !fs->terrain_cache || vw <= 0 || vh <= 0 ||
+        (size_t)vw > fs->terrain_cache_cap / (size_t)vh) {
         realmrun_map_render(&fs->view, &sc, fb, fb_w, fb_h, dst_x, dst_y);
         return;
     }
-    realmrun_map_render(&fs->view, &fs->scene, fb, fb_w, fb_h, dst_x, dst_y);
+
+    uint64_t sig = tc_scene_signature(&fs->view, &sc);
+    if (fs->tc_valid && fs->tc_w == vw && fs->tc_h == vh &&
+        fs->tc_tile_px == fs->view.tile_px && fs->tc_anim_tick == fs->view.anim_tick &&
+        fs->tc_shade_areas == fs->view.shade_areas && fs->tc_sprites_hidden == hidden &&
+        fs->tc_map == sc.map && fs->tc_sprites == sc.sprites && fs->tc_scene_sig == sig) {
+        long dx = fs->view.scroll_x - fs->tc_scroll_x;
+        long dy = fs->view.scroll_y - fs->tc_scroll_y;
+        if (dx > -vw && dx < vw && dy > -vh && dy < vh &&
+            !(fs->view.dirty && dx == 0 && dy == 0)) {
+            if (dx != 0 || dy != 0)
+                tc_scroll(fs, &sc, vw, vh, (int)dx, (int)dy);
+            fs->tc_scroll_x = fs->view.scroll_x;
+            fs->tc_scroll_y = fs->view.scroll_y;
+            tc_blit_to_fb(fs->terrain_cache, vw, vh, fb, fb_w, fb_h, dst_x, dst_y);
+            fs->view.dirty = 0;
+            return;
+        }
+    }
+
+    realmrun_map_render(&fs->view, &sc, fs->terrain_cache, vw, vh, 0, 0);
+    fs->tc_w = vw;
+    fs->tc_h = vh;
+    fs->tc_sprites_hidden = hidden;
+    fs->tc_scroll_x = fs->view.scroll_x;
+    fs->tc_scroll_y = fs->view.scroll_y;
+    fs->tc_tile_px = fs->view.tile_px;
+    fs->tc_anim_tick = fs->view.anim_tick;
+    fs->tc_shade_areas = fs->view.shade_areas;
+    fs->tc_scene_sig = sig;
+    fs->tc_map = sc.map;
+    fs->tc_sprites = sc.sprites;
+    fs->tc_valid = 1;
+    tc_blit_to_fb(fs->terrain_cache, vw, vh, fb, fb_w, fb_h, dst_x, dst_y);
+    fs->view.dirty = 0;
 }
 
 void realmrun_frontend_session_render(realmrun_frontend_session *fs,
@@ -2911,6 +3099,7 @@ realmrun_err realmrun_frontend_session_load_blob(realmrun_frontend_session *fs,
     realmrun_err e = realmrun_session_load_with_frontend(
         &fs->session, blob, len, map, &cfg, &fs->codepatch, fe,
         REALMRUN_SAVEGAME_MAX_FRONTEND, &fe_len, &has_fe);
+    realmrun_frontend_session_invalidate_terrain(fs);
     if (e == REALMRUN_OK && has_fe)
         frontend_blob_apply(fs, fe, fe_len);
     free(fe);

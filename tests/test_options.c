@@ -24,6 +24,8 @@ static void check_new_defaults(const realmrun_options *opt)
     CHECK(opt->win_h == 0);
     CHECK(opt->win_maximized == 0);
     CHECK(opt->side_panels == 1);
+    CHECK(opt->vsync == 1);
+    CHECK(opt->smooth_motion == 1);
 }
 
 static void test_display_mode(void)
@@ -224,6 +226,8 @@ int main(void)
     opt.win_h = -9;
     opt.win_maximized = 99999;
     opt.side_panels = 9;
+    opt.vsync = 9;
+    opt.smooth_motion = 9;
     realmrun_options_clamp(&opt);
     CHECK(opt.scale_mode == REALMRUN_SCALE_COUNT - 1);
     CHECK(opt.crt_scanlines == 0);
@@ -237,13 +241,19 @@ int main(void)
     CHECK(opt.win_h == 0);
     CHECK(opt.win_maximized == 1);
     CHECK(opt.side_panels == 1);
+    CHECK(opt.vsync == 1);
+    CHECK(opt.smooth_motion == 1);
     opt.win_w = 1;
     opt.win_h = 1;
     opt.side_panels = -9;
+    opt.vsync = -1;
+    opt.smooth_motion = -1;
     realmrun_options_clamp(&opt);
     CHECK(opt.win_w == 640);
     CHECK(opt.win_h == 480);
     CHECK(opt.side_panels == 0);
+    CHECK(opt.vsync == 0);
+    CHECK(opt.smooth_motion == 0);
     opt.win_w = -1;
     opt.win_h = 99999;
     realmrun_options_clamp(&opt);
@@ -359,11 +369,17 @@ int main(void)
     opt.win_h = 1080;
     opt.win_maximized = 1;
     realmrun_options_clamp(&opt); /* save() writes the clamped / reconciled copy */
-    CHECK(realmrun_options_save(&opt, path) == REALMRUN_OK);
 
     realmrun_options loaded;
-    CHECK(realmrun_options_load(&loaded, path) == REALMRUN_OK);
-    CHECK(memcmp(&loaded, &opt, sizeof(opt)) == 0);
+    for (int enabled = 0; enabled <= 1; ++enabled) {
+        opt.vsync = enabled;
+        opt.smooth_motion = 1 - enabled;
+        CHECK(realmrun_options_save(&opt, path) == REALMRUN_OK);
+        CHECK(realmrun_options_load(&loaded, path) == REALMRUN_OK);
+        CHECK(loaded.vsync == opt.vsync);
+        CHECK(loaded.smooth_motion == opt.smooth_motion);
+        CHECK(memcmp(&loaded, &opt, sizeof(opt)) == 0);
+    }
 
     unlink(path);
     snprintf(path, sizeof(path), "%s/nested", dir);

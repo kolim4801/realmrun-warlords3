@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "sdl_loop.h"
+#include "sdl_smooth.h"
 
 #include <SDL.h>
 #include <dirent.h>
@@ -64,11 +65,7 @@
 
 /* Dynamically-sized indexed framebuffer (the logical resolution is only known at
  * run time once the preset is applied). */
-typedef struct {
-    int w, h;
-    uint8_t *pixels;      /* w*h 8bpp indices */
-    uint8_t palette[768]; /* 256 * (R,G,B) */
-} game_fb;
+
 
 /* A visible placeholder so the window is not blank (checkerboard over a ramp
  * palette). Replaced by real rendering once the game/UI layers land. */
@@ -135,6 +132,9 @@ static int upload_rect(SDL_Texture *tex, const game_fb *fb, realmrun_rect r, uin
     return SDL_UpdateTexture(tex, &sr, scratch, r.w * 4);
 }
 
+ realmrun_options g_active_options;
+static SDL_Renderer *g_active_ren;
+
 static SDL_Renderer *create_renderer(SDL_Window *win)
 {
     /* D-019: force GLES2 first (Mali-G31 is GLES 2/3 only), software fallback.
@@ -145,10 +145,13 @@ static SDL_Renderer *create_renderer(SDL_Window *win)
     const char *forced = SDL_getenv("SDL_RENDER_DRIVER");
     if (forced && *forced) {
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, forced);
-        return SDL_CreateRenderer(win, -1, 0);
+        return SDL_CreateRenderer(win, -1, g_active_options.vsync ? SDL_RENDERER_PRESENTVSYNC : 0);
     }
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
-    SDL_Renderer *r = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    SDL_Renderer *r = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED |
+                                          (g_active_options.vsync ? SDL_RENDERER_PRESENTVSYNC : 0));
+    if (!r)
+        r = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
     if (!r) {
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
         r = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
@@ -236,8 +239,15 @@ typedef struct {
     uint32_t      movement_seq;
 } sdl_surface;
 
-static realmrun_options g_active_options;
 static realmrun_rotation g_rotation;
+static SDL_Texture *g_present_tex;
+static SDL_Texture *g_cursor_tex;
+static SDL_Renderer *g_gpu_cursor_failed_ren;
+static SDL_Renderer *g_cursor_tex_ren;
+static const realmrun_pcx *g_cursor_tex_art;
+static uint8_t g_cursor_tex_kind, g_cursor_tex_anim;
+static uint64_t g_cursor_tex_pal_hash, g_tex_drop_gen;
+static int g_cursor_tex_fallback;
 static int g_curved_presented;
 static int g_curved_sw;
 static int g_curved_sw_w, g_curved_sw_h;
@@ -440,6 +450,12 @@ static void sdl_pixel_texture_free(sdl_pixel_texture *surface)
 
 static void sdl_drop_cached_textures(void)
 {
+    g_tex_drop_gen++;
+    if (g_cursor_tex) SDL_DestroyTexture(g_cursor_tex);
+    g_cursor_tex = NULL;
+    g_gpu_cursor_failed_ren = NULL;
+    g_cursor_tex_ren = NULL;
+    g_cursor_tex_art = NULL;
     sdl_sw_curved_free();
     sdl_setup_prev_free();
     sdl_clear_curved_slice_cache();
@@ -1614,10 +1630,92 @@ static void sdl_draw_crt_scanlines(SDL_Renderer *ren, const SDL_Rect *dst, int e
         return;
     }
 #endif
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    SDL_Texture *scan = sdl_crt_scan_texture(ren, dst->h);
+    if (scan && SDL_RenderCopy(ren, scan, NULL, dst) == 0) return;
+#endif
     sdl_draw_scanline_lines(ren, dst);
 }
 
-static SDL_Texture *g_present_tex;
+static int sdl_draw_gpu_cursor(SDL_Renderer *ren, const realmrun_hud_view_model *hud,
+                                const game_fb *fb, const SDL_Rect *dst)
+{
+    if (!ren || !hud || !fb || !dst) return 0;
+    if (!hud->cursor_visible) return 1;
+    if (dst->w <= 0 || dst->h <= 0 || fb->w <= 0 || fb->h <= 0) return 0;
+    int src_x, src_y, hx, hy;
+    realmrun_hud_cursor_geom(hud->cursor_kind, hud->cursor_anim, &src_x, &src_y, &hx, &hy);
+    int is_fallback = sdl_cursor_fallback(hud);
+    if (is_fallback) hx = hy = 4;
+    uint64_t pal_hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < sizeof fb->palette; ++i)
+        pal_hash = (pal_hash ^ fb->palette[i]) * UINT64_C(1099511628211);
+    if (!g_cursor_tex || g_cursor_tex_ren != ren || g_cursor_tex_art != hud->cursors_art ||
+        g_cursor_tex_kind != hud->cursor_kind || g_cursor_tex_anim != hud->cursor_anim ||
+        g_cursor_tex_pal_hash != pal_hash || g_cursor_tex_fallback != is_fallback) {
+        uint32_t pixels[25][32] = {{0}};
+        for (int y = 0; y < 25; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                uint8_t idx;
+                if (is_fallback) {
+                    if (x >= 9 || y >= 9 || (x != 4 && y != 4)) continue;
+                    idx = hud->gold_idx ? hud->gold_idx : hud->ink;
+                } else {
+                    const realmrun_pcx *art = hud->cursors_art;
+                    uint8_t raw = art->pixels[(src_y + y) * art->width + src_x + x];
+                    if (hud->cursors_key[raw]) continue;
+                    idx = hud->cursors_lut[raw];
+                }
+                const uint8_t *rgb = fb->palette + 3u * idx;
+                const uint8_t pixel[4] = {rgb[0], rgb[1], rgb[2], 255u};
+                memcpy(&pixels[y][x], pixel, 4);
+            }
+        }
+        if (g_cursor_tex) SDL_DestroyTexture(g_cursor_tex);
+        g_cursor_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 32, 25);
+        if (!g_cursor_tex) return 0;
+        if (SDL_SetTextureBlendMode(g_cursor_tex, SDL_BLENDMODE_BLEND) != 0 ||
+            SDL_UpdateTexture(g_cursor_tex, NULL, pixels, sizeof pixels[0]) != 0) {
+            SDL_DestroyTexture(g_cursor_tex);
+            g_cursor_tex = NULL;
+            return 0;
+        }
+        (void)SDL_SetTextureScaleMode(g_cursor_tex, SDL_ScaleModeNearest);
+        g_cursor_tex_ren = ren;
+        g_cursor_tex_art = hud->cursors_art;
+        g_cursor_tex_kind = hud->cursor_kind;
+        g_cursor_tex_anim = hud->cursor_anim;
+        g_cursor_tex_pal_hash = pal_hash;
+        g_cursor_tex_fallback = is_fallback;
+    }
+    int gx = hud->cursor_x - hx, gy = hud->cursor_y - hy;
+    SDL_Rect target;
+    if (g_curved_presented && !g_curved_sw && g_curved_mesh_valid &&
+        g_curved_frame.w > 0 && g_curved_frame.h > 0 && g_curved_dst.w > 0 && g_curved_dst.h > 0) {
+        rr_rect frame = {g_curved_frame.x, g_curved_frame.y, g_curved_frame.w, g_curved_frame.h};
+        float px[2], py[2];
+        for (int i = 0; i < 2; ++i) {
+            float x = g_curved_dst.x + (gx + i * 32) * (float)g_curved_dst.w / fb->w;
+            float y = g_curved_dst.y + (gy + i * 25) * (float)g_curved_dst.h / fb->h;
+            float u = 2.f * (x - frame.x) / frame.w - 1.f;
+            float v = 2.f * (y - frame.y) / frame.h - 1.f;
+            rr_curved_project(u, v, &frame, &px[i], &py[i], NULL);
+        }
+        target.x = (int)lroundf(px[0]);
+        target.y = (int)lroundf(py[0]);
+        target.w = (int)lroundf(px[1]) - target.x;
+        target.h = (int)lroundf(py[1]) - target.y;
+    } else {
+        target.x = dst->x + (int)((int64_t)gx * dst->w / fb->w);
+        target.y = dst->y + (int)((int64_t)gy * dst->h / fb->h);
+        target.w = (int)(32LL * dst->w / fb->w);
+        target.h = (int)(25LL * dst->h / fb->h);
+    }
+    target.w = SDL_max(1, target.w);
+    target.h = SDL_max(1, target.h);
+    return SDL_RenderCopy(ren, g_cursor_tex, NULL, &target) == 0;
+}
+
 static int g_applied_display_mode;
 static char g_ui_banner[128];
 static Uint32 g_ui_banner_until = 0;
@@ -1649,9 +1747,11 @@ static void sdl_reset_framebuffer_texture(sdl_surface *s)
 
 static void sdl_apply_display_filter(void)
 {
+    ++g_tex_drop_gen; /* A filter change can release the cached xBR texture. */
     g_applied_display_mode = g_active_options.display_mode;
-    if (!realmrun_options_display_curved(&g_active_options)) {
+    if (!realmrun_options_display_curved(&g_active_options))
         sdl_sw_curved_free();
+    if (!realmrun_options_display_curved(&g_active_options) && !g_active_options.crt_scanlines) {
         if (g_crt_scan_tex) SDL_DestroyTexture(g_crt_scan_tex);
         g_crt_scan_tex = NULL;
         g_crt_scan_ren = NULL;
@@ -1741,7 +1841,7 @@ static int sdl_draw_setup_panels_ex(SDL_Renderer *ren, int out_w, int out_h, con
                 if (curved_mesh || !present_panels) return -1;
                 continue;
             }
-            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.7.2");
+            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.8.0");
             panel->tex_dirty = 1;
             if (out_dirty_mask) *out_dirty_mask |= (1 << i);
             g_setup_panel_ready[i] = 1;
@@ -1853,6 +1953,7 @@ static void setup_present_ex(sdl_surface *s, int show_panels)
         sdl_compute_present_dst(s->fb->w, s->fb->h, out_w, out_h,
                                 g_active_options.scale_mode, &dst);
         int panels_shown = show_panels && sdl_side_panels_visible(out_w, out_h, &dst, NULL, NULL, NULL);
+        ++g_tex_drop_gen; /* Setup and modal screens reuse the session textures. */
         SDL_Texture *frame_tex = sdl_frame_texture(s->ren, s->tex, s->fb, NULL, 0, xbr_dirty_full, 1);
         SDL_SetRenderDrawColor(s->ren, 0, 0, 0, 255);
         int clear_rc = SDL_RenderClear(s->ren);
@@ -1997,10 +2098,10 @@ void realmrun_sdl_loop_set_movie_backend(const realmrun_movie_backend *backend,
     g_movie_backend_user = user;
 }
 
-static float    g_cursor_fx = 320.0f;
-static float    g_cursor_fy = 240.0f;
-static int      g_cursor_x = 320;
-static int      g_cursor_y = 240;
+ float    g_cursor_fx = 320.0f;
+ float    g_cursor_fy = 240.0f;
+ int      g_cursor_x = 320;
+ int      g_cursor_y = 240;
 static uint32_t g_last_stick_ms = 0;
 static uint32_t g_last_rstick_ms = 0;
 static uint32_t g_last_menu_stick_ms = 0;
@@ -2121,6 +2222,10 @@ static void sdl_sync_live_options(realmrun_sdl_loop_opts *opts,
                                   int save_disk)
 {
     realmrun_options_clamp(&g_active_options);
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (g_active_ren && !sdl_renderer_is_software(g_active_ren))
+        (void)SDL_RenderSetVSync(g_active_ren, g_active_options.vsync ? 1 : 0);
+#endif
     if (g_active_options.display_mode != g_applied_display_mode)
         sdl_apply_display_filter();
     int w3cp_changed = (g_active_options.w3cp_core ? 1 : 0) != g_synced_w3cp_core ||
@@ -2264,8 +2369,6 @@ static int sdl_is_real_mouse_motion(const SDL_Event *ev)
     return 1;
 }
 
-static void sdl_blit_cursor_pcx(game_fb *fb, const realmrun_pcx *pcx,
-                                int cx, int cy, int col, int row, int hx, int hy);
 
 static void setup_render(sdl_surface *s, const realmrun_setup_screen *scr,
                          const realmrun_setup_chrome_config *chrome_cfg)
@@ -2294,7 +2397,7 @@ static int sdl_load_pcx(realmrun_vfs *vfs, const char *rel1, const char *rel2,
     return 0;
 }
 
-static uint8_t sdl_nearest_rgb(const uint8_t pal[768], uint8_t r, uint8_t g, uint8_t b)
+uint8_t sdl_nearest_rgb(const uint8_t pal[768], uint8_t r, uint8_t g, uint8_t b)
 {
     int best = 0;
     int best_d = 0x7fffffff;
@@ -2577,50 +2680,7 @@ static int sdl_display_shortcut(SDL_Event *ev)
     return 1;
 }
 
-static void sdl_blit_cursor_pcx(game_fb *fb, const realmrun_pcx *pcx,
-                                int cx, int cy, int col, int row, int hx, int hy)
-{
-    if (!fb || !fb->pixels || !pcx || !pcx->pixels ||
-        pcx->width < 288 || pcx->height < 200)
-        return;
-    int src_x = col * 32;
-    int src_y = row * 25;
-    if (src_x < 0 || src_y < 0 ||
-        src_x + 32 > (int)pcx->width || src_y + 25 > (int)pcx->height)
-        return;
-
-    uint8_t lut[256];
-    uint8_t key[256];
-    memset(key, 0, sizeof(key));
-    key[11] = 1; /* Cursors.pcx uses index 11 (255,0,255) for background; index 10 (pixels[0]) is black outline */
-    for (int i = 0; i < 256; i++) {
-        uint8_t r = pcx->palette[3 * i + 0];
-        uint8_t g = pcx->palette[3 * i + 1];
-        uint8_t b = pcx->palette[3 * i + 2];
-        if ((r >= 248 && g <= 8 && b >= 248) ||
-            (r <= 20 && g >= 248 && b <= 20))
-            key[i] = 1;
-        lut[i] = sdl_nearest_rgb(fb->palette, r, g, b);
-    }
-
-    int dst_x = cx - hx;
-    int dst_y = cy - hy;
-    for (int ry = 0; ry < 25; ry++) {
-        int dy = dst_y + ry;
-        if (dy < 0 || dy >= fb->h) continue;
-        const uint8_t *srow = pcx->pixels + (size_t)(src_y + ry) * pcx->width + (size_t)src_x;
-        uint8_t *drow = fb->pixels + (size_t)dy * (size_t)fb->w;
-        for (int rx = 0; rx < 32; rx++) {
-            int dx = dst_x + rx;
-            if (dx < 0 || dx >= fb->w) continue;
-            uint8_t idx = srow[rx];
-            if (key[idx]) continue;
-            drow[dx] = lut[idx];
-        }
-    }
-}
-
-static int sdl_left_stick_deflected(int *out_ax, int *out_ay)
+int sdl_left_stick_deflected(int *out_ax, int *out_ay)
 {
     const int deadzone = 8500;
     int best_ax = 0, best_ay = 0, best_mag = 0;
@@ -2789,6 +2849,16 @@ static int sdl_poll_left_stick_cursor(int max_w, int max_h)
     return 1;
 }
 
+static int g_ai_touch_ff;
+static int g_rstick_was_active;
+static void sdl_reset_episode_visual_state(void)
+{
+    if (g_cursor_tex) { SDL_DestroyTexture(g_cursor_tex); g_cursor_tex = NULL; g_cursor_tex_ren = NULL; }
+    g_cursor_tex_art = NULL;
+    sdl_smooth_reset();
+    g_stick_mag_active = g_stick_was_active = 0; g_ai_touch_ff = 0;
+}
+
 /* Right Stick smoothly pans the tactical map camera without showing a cursor. */
 static int sdl_poll_right_stick_camera(realmrun_frontend_session *fs,
                                        realmrun_redraw *rd,
@@ -2797,12 +2867,19 @@ static int sdl_poll_right_stick_camera(realmrun_frontend_session *fs,
     const int deadzone = 8500;
     int rx = 0, ry = 0;
     if (!fs || !fs->opened || map_blocked || !sdl_right_stick_deflected(&rx, &ry)) {
+        if (g_rstick_was_active && !map_blocked && fs && fs->opened) sdl_pan_release();
+        if (map_blocked) sdl_pan_cancel();
+        g_rstick_was_active = 0;
         g_last_rstick_ms = 0;
         g_cam_accum_x = 0.0f;
         g_cam_accum_y = 0.0f;
         return 0;
     }
 
+    if (!g_rstick_was_active) sdl_pan_cancel();
+    g_rstick_was_active = 1;
+    g_pan_inertia_active = 0;
+    sdl_cam_glide_cancel();
     uint32_t now = SDL_GetTicks();
     uint32_t dt_ms = 16u;
     if (g_last_rstick_ms != 0) {
@@ -2827,6 +2904,7 @@ static int sdl_poll_right_stick_camera(realmrun_frontend_session *fs,
     float ax_abs = nx < 0.0f ? -nx : nx;
     float ay_abs = ny < 0.0f ? -ny : ny;
     float dt_s = (float)dt_ms * 0.001f;
+    sdl_pan_velocity(nx * (180.0f + 420.0f * ax_abs), ny * (180.0f + 420.0f * ay_abs));
     g_cam_accum_x += nx * (180.0f + 420.0f * ax_abs) * dt_s;
     g_cam_accum_y += ny * (180.0f + 420.0f * ay_abs) * dt_s;
 
@@ -6227,7 +6305,7 @@ typedef struct {
 static const char *const k_mm_opt_tabs[] = {
     "1. Audio & Gameplay", "2. Display & Controls"
 };
-static const int k_mm_opt_rows[] = {9, 12};
+static const int k_mm_opt_rows[] = {11, 12};
 static const char *const k_mm_opt_speed[] = {"Slow", "Normal", "Fast", "Instant"};
 static const char *const k_mm_opt_ai[] = {"1x", "2x", "4x", "Instant"};
 static const char *const k_mm_opt_combat[] = {"Full Arena", "Fast", "Summary"};
@@ -6245,7 +6323,9 @@ static const sdl_mm_option k_mm_options[2][12] = {
         {"Combat Display", &g_active_options.combat_mode, REALMRUN_COMBAT_MODE_COUNT, k_mm_opt_combat},
         {"Auto-Save", &g_active_options.autosave, REALMRUN_AUTOSAVE_COUNT, k_mm_opt_autosave},
         {"W3CP Core Fixes", &g_active_options.w3cp_core, 2, NULL},
-        {"W3CP Balance Tweaks", &g_active_options.w3cp_tweaks, 2, NULL}
+        {"W3CP Balance Tweaks", &g_active_options.w3cp_tweaks, 2, NULL},
+        {"Smooth Motion", &g_active_options.smooth_motion, 2, NULL},
+        {"VSync", &g_active_options.vsync, 2, NULL}
     }, {
         {"Display Scaling", &g_active_options.scale_mode, REALMRUN_SCALE_COUNT, k_mm_opt_scale},
         {"Display Filter", &g_active_options.display_mode, REALMRUN_DISPLAY_COUNT, NULL},
@@ -8198,7 +8278,7 @@ static int sdl_restore_saved_goal_path(const realmrun_frontend_session *fs,
 static void sdl_cancel_march(const realmrun_frontend_session *fs,
                              realmrun_hud_view_model *hud, realmrun_redraw *rd);
 
-static uint64_t g_path_gen = 0u;
+ uint64_t g_path_gen = 0u;
 static uint64_t g_path_built_defer_hash = 0u;
 static int g_path_built_turn = -1;
 static uint64_t g_goal_gen[REALMRUN_STACK_POOL];
@@ -8518,9 +8598,7 @@ static void sdl_focus_active_side_stack(realmrun_frontend_session *fs,
         }
     }
     if (center_x >= 0) {
-        realmrun_frontend_session_scroll(fs,
-            center_x - fs->view.view_w / 2 - (int)fs->view.scroll_x,
-            center_y - fs->view.view_h / 2 - (int)fs->view.scroll_y);
+        sdl_cam_glide_to(fs, NULL, center_x - fs->view.view_w / 2, center_y - fs->view.view_h / 2);
         realmrun_hud_sync(hud, fs);
     }
     sdl_restore_saved_goal_path(fs, hud);
@@ -8597,9 +8675,7 @@ static void sdl_cycle_selected_stack(realmrun_frontend_session *fs,
             int tp = (int)(fs->view.tile_px ? fs->view.tile_px : 48u);
             int cx = (int)s->x * tp - fs->view.view_w / 2 + tp / 2;
             int cy = (int)s->y * tp - fs->view.view_h / 2 + tp / 2;
-            realmrun_frontend_session_scroll(fs,
-                                             cx - (int)fs->view.scroll_x,
-                                             cy - (int)fs->view.scroll_y);
+            sdl_cam_glide_to(fs, NULL, cx, cy);
             sdl_restore_saved_goal_path(fs, hud);
             return;
         }
@@ -8658,9 +8734,7 @@ static void sdl_select_next_unmoved_stack(realmrun_frontend_session *fs,
     int tp = (int)(fs->view.tile_px ? fs->view.tile_px : 48u);
     int cx = (int)s->x * tp - fs->view.view_w / 2 + tp / 2;
     int cy = (int)s->y * tp - fs->view.view_h / 2 + tp / 2;
-    realmrun_frontend_session_scroll(fs,
-                                     cx - (int)fs->view.scroll_x,
-                                     cy - (int)fs->view.scroll_y);
+    sdl_cam_glide_to(fs, NULL, cx, cy);
     sdl_restore_saved_goal_path(fs, hud);
 }
 
@@ -8778,9 +8852,7 @@ sdl_center_capital_or_hero(realmrun_frontend_session *fs,
     int center_offset = city ? tp : tp / 2;
     int cx = x * tp - fs->view.view_w / 2 + center_offset;
     int cy = y * tp - fs->view.view_h / 2 + center_offset;
-    realmrun_frontend_session_scroll(fs,
-                                     cx - (int)fs->view.scroll_x,
-                                     cy - (int)fs->view.scroll_y);
+    sdl_cam_glide_to(fs, NULL, cx, cy);
 }
 
 static int sdl_dir_from_delta(int dx, int dy)
@@ -9556,6 +9628,7 @@ static int sdl_is_side_ai(const realmrun_frontend_session *fs, int side);
 
 static void sdl_music_rotate_if_eof(realmrun_sdl_audio *audio)
 {
+    if (audio) realmrun_sdl_audio_pump(audio);
     if (audio && audio->dev && audio->vfs) {
         SDL_LockAudioDevice(audio->dev);
         int need_rotate = (!audio->music.loop && !audio->music.playing &&
@@ -9596,8 +9669,10 @@ static void sdl_music_rotate_if_eof(realmrun_sdl_audio *audio)
 static int sdl_ai_speed_effective(void)
 {
     SDL_PumpEvents();
-    return SDL_GetKeyboardState(NULL)[SDL_SCANCODE_SPACE] ?
-        REALMRUN_AI_SPEED_INSTANT : g_active_options.ai_speed;
+    if (SDL_GetKeyboardState(NULL)[SDL_SCANCODE_SPACE] || g_ai_touch_ff) return REALMRUN_AI_SPEED_INSTANT;
+    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++)
+        if (g_open_pads[i] && SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) return REALMRUN_AI_SPEED_INSTANT;
+    return g_active_options.ai_speed;
 }
 
 static int sdl_ai_delay_ms(int delay_ms, int speed)
@@ -10643,7 +10718,15 @@ static void sdl_ai_wait(sdl_ai_battle_ctx *c, int delay_ms)
     do {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_FINGERDOWN) g_ai_touch_ff = 1;
+            if (ev.type == SDL_FINGERUP) g_ai_touch_ff = 0;
+            if (ev.type == SDL_WINDOWEVENT &&
+                (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+                 ev.window.event == SDL_WINDOWEVENT_HIDDEN ||
+                 ev.window.event == SDL_WINDOWEVENT_MINIMIZED)) g_ai_touch_ff = 0;
+            if (sdl_display_shortcut(&ev) && c->surf) setup_present(c->surf);
             if (ev.type == SDL_QUIT) {
+                g_ai_touch_ff = 0;
                 c->quit_requested = 1;
                 return;
             }
@@ -10996,6 +11079,7 @@ static void sdl_run_end_turn_with_ai_camera(sdl_surface *surf,
         }
         sdl_purge_inactive_defers(g);
         if (g_ai_battle_ctx.quit_requested || (ai_err == REALMRUN_OK && arep.aborted)) {
+            g_ai_touch_ff = 0;
             g_quit_requested = 1;
             (void)sdl_update_eliminations_and_check_endgame(surf, fs, hud);
             return;
@@ -11790,8 +11874,9 @@ static int sdl_step_selected_stack_ex(sdl_surface *surf,
     int dir = sdl_dir_from_delta(dx, dy);
     hud->stack_dir[idx] = (uint8_t)dir;
 
-    int nx = (int)sel->x + dx;
-    int ny = (int)sel->y + dy;
+    int prev_x = (int)sel->x, prev_y = (int)sel->y;
+    int nx = prev_x + dx;
+    int ny = prev_y + dy;
     if (!fs->scene.map || nx < 0 || ny < 0 ||
         nx >= (int)fs->scene.map->width || ny >= (int)fs->scene.map->height) {
         realmrun_redraw_mark_all(rd);
@@ -12431,6 +12516,10 @@ check_step_cost:;
     /* Keep the map stationary while figures walk across the viewport; only
      * scroll when the stack steps within 1 tile of the viewport border. */
     int tp = (int)(fs->view.tile_px ? fs->view.tile_px : 48u);
+    if (!is_session_map_blocked(fs, hud) && st->stacks[idx].used &&
+        (int)st->stacks[idx].x == nx && (int)st->stacks[idx].y == ny) {
+        sdl_start_march_interp(hud, idx, fs->session.game.turn, st->slot_gen[idx], prev_x, prev_y, nx, ny, tp, sdl_step_delay_ms());
+    } else sdl_cancel_march_interp(hud);
     int px = nx * tp;
     int py = ny * tp;
     int sx = (int)fs->view.scroll_x;
@@ -12449,7 +12538,7 @@ check_step_cost:;
     else if (py + tp > sy + vh - margin_y)
         scroll_dy = (py + tp) - (sy + vh - margin_y);
     if (scroll_dx != 0 || scroll_dy != 0)
-        realmrun_frontend_session_scroll(fs, scroll_dx, scroll_dy);
+        sdl_cam_glide_to(fs, rd, sx + scroll_dx, sy + scroll_dy);
 
     if (hud->selected_stack_index != idx)
         realmrun_hud_select_stack(hud, fs, idx);
@@ -13789,18 +13878,6 @@ static uint16_t g_goal_retry_y = UINT16_MAX;
 static uint8_t g_goal_retry_mask = 0u;
 static uint64_t g_goal_retry_defer_hash = 0u;
 static uintptr_t g_goal_retry_fs, g_goal_retry_map;
-
-static uint64_t sdl_hud_path_hash(const realmrun_hud_view_model *hud)
-{
-    uint64_t path_hash = UINT64_C(14695981039346656037);
-    for (int k = hud->path_start; k < hud->path_len; k++) {
-        const uint16_t point[] = {hud->path_x[k], hud->path_y[k]};
-        const unsigned char *bytes = (const unsigned char *)point;
-        for (size_t j = 0; j < sizeof(point); j++)
-            path_hash = (path_hash ^ bytes[j]) * UINT64_C(1099511628211);
-    }
-    return path_hash;
-}
 
 /* Keep hover labels aligned with the tactical HUD click regions. */
 enum {
@@ -16538,9 +16615,7 @@ static void sdl_handle_session_click(sdl_surface *surf,
                 int tpx = (int)(opts->session->view.tile_px > 0 ? opts->session->view.tile_px : 48u);
                 int cx = tx * tpx - map_view_w / 2 + tpx / 2;
                 int cy = ty * tpx - map_view_h / 2 + tpx / 2;
-                (void)realmrun_frontend_session_scroll(
-                    opts->session, cx - (int)opts->session->view.scroll_x,
-                    cy - (int)opts->session->view.scroll_y);
+                sdl_cam_glide_to(opts->session, rd, cx, cy);
                 realmrun_redraw_mark_all(rd);
                 return;
             }
@@ -16560,9 +16635,7 @@ static void sdl_handle_session_click(sdl_surface *surf,
                         int tpx = (int)(opts->session->view.tile_px > 0 ? opts->session->view.tile_px : 48u);
                         int cx = (int)cc->x * tpx - map_view_w / 2 + tpx / 2;
                         int cy = (int)cc->y * tpx - map_view_h / 2 + tpx / 2;
-                        (void)realmrun_frontend_session_scroll(
-                            opts->session, cx - (int)opts->session->view.scroll_x,
-                            cy - (int)opts->session->view.scroll_y);
+                        sdl_cam_glide_to(opts->session, rd, cx, cy);
                         realmrun_redraw_mark_all(rd);
                         return;
                     }
@@ -17583,6 +17656,7 @@ static void sdl_loop_cleanup(const sdl_surface *surf, uint8_t *pixels)
     g_curved_mesh_valid = 0;
     g_present_tex = NULL;
     SDL_DestroyTexture(surf->tex);
+    g_active_ren = NULL;
     SDL_DestroyRenderer(surf->ren);
     SDL_DestroyWindow(surf->win);
     SDL_Quit();
@@ -18037,6 +18111,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         SDL_Quit();
         return 1;
     }
+    g_active_ren = ren;
     SDL_RendererInfo ren_info; /* log what actually got selected (L5b: the
                                 * 2026-11-09 "software-wayland" row was really
                                 * opengles2 — env override silently ignored) */
@@ -18047,6 +18122,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
                                          SDL_TEXTUREACCESS_STREAMING, game_w, game_h);
     if (!tex) {
         fprintf(stderr, "realmrun: SDL_CreateTexture failed: %s\n", SDL_GetError());
+        g_active_ren = NULL;
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_Quit();
@@ -18070,6 +18146,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         free(scratch);
         g_present_tex = NULL;
         SDL_DestroyTexture(tex);
+        g_active_ren = NULL;
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_Quit();
@@ -18120,6 +18197,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
      * non-campaign runs). Everything declared below is per-episode state
      * re-initialised on every pass, so the backward jump is a fresh open. */
 reopen_episode:
+    sdl_reset_episode_visual_state();
     sdl_reset_march();
     rr_protocol_reset(&g_panel_protocol);
     last_human_side = -1;
@@ -18465,6 +18543,7 @@ reopen_episode:
     int touch_active = 0;
     int touch_dragged = 0;
     uint32_t touch_down_ms = 0;
+    uint32_t touch_last_motion_ms = 0;
     int touch_long_fired = 0;
     int touch_down_gx = 0, touch_down_gy = 0;
     int touch_last_gx = 0, touch_last_gy = 0;
@@ -18482,6 +18561,15 @@ reopen_episode:
     int end_turn_warn_side = -1;
     uint32_t end_turn_movement_seq = surf.movement_seq;
 
+    int frame_presented_once = 0, cursor_only_dirty = 0;
+    uint64_t last_drop_gen = 0;
+    SDL_Texture *last_frame_tex = NULL;
+    SDL_Rect last_dst = {0};
+    int last_out_w = 0, last_out_h = 0, last_panels_shown = 0, last_viewer_side = 0;
+    int last_full_curved = 0, last_display_mode = -1, last_scale_mode = -1;
+    int last_crt = -1, last_side_panels = -1, last_rot = -1;
+    int last_cursor_x = -1, last_cursor_y = -1, last_cursor_vis = 0;
+    uint8_t last_cursor_kind = 0, last_cursor_anim = 0;
     sdl_phase("session", active_scn_dir);
 
     while (running && !g_quit_requested) {
@@ -18575,7 +18663,22 @@ reopen_episode:
             realmrun_redraw_mark_all(&rd);
         }
 
-        if (!realmrun_redraw_should_present(&rd)) {
+        int use_gpu_cursor = !sdl_renderer_is_software(ren) && g_rotation == REALMRUN_ROT_0 && !g_curved_sw && g_gpu_cursor_failed_ren != ren;
+        int can_cursor_only = use_gpu_cursor && frame_presented_once &&
+            last_drop_gen == g_tex_drop_gen && last_display_mode == (int)g_active_options.display_mode &&
+            last_scale_mode == (int)g_active_options.scale_mode && last_crt == g_active_options.crt_scanlines &&
+            last_side_panels == g_active_options.side_panels && last_rot == (int)g_rotation &&
+            last_frame_tex && !(SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+        if (cursor_only_dirty && !can_cursor_only) {
+            cursor_only_dirty = 0;
+            realmrun_redraw_mark_all(&rd);
+        }
+        if (opts->session && opts->session->opened &&
+            !(SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+            int s_blocked = is_session_map_blocked(opts->session, &hud);
+            sdl_tick_smooth(opts->session, &hud, &rd, s_blocked, map_dst_x, map_dst_y, map_view_w, map_view_h);
+        }
+        if (!realmrun_redraw_should_present(&rd) && !(cursor_only_dirty && can_cursor_only)) {
             /* Nothing to draw: block until an event or the timer deadline. */
             int32_t timeout = realmrun_redraw_wait_timeout_ms(&rd, now);
             if (touch_timeout >= 0 && (timeout < 0 || timeout > touch_timeout))
@@ -18634,6 +18737,8 @@ reopen_episode:
                 if (timeout < 0 || timeout > march_timeout)
                     timeout = march_timeout;
             }
+            int smooth_timeout = (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) ? -1 : sdl_smooth_active_timeout_ms(now);
+            if (smooth_timeout >= 0 && (timeout < 0 || timeout > smooth_timeout)) timeout = smooth_timeout;
             SDL_Event ev;
             int got;
             if (timeout < 0)
@@ -18794,8 +18899,11 @@ reopen_episode:
                 } else if (hud.cursor_visible) {
                     uint8_t anim = (uint8_t)((SDL_GetTicks() / 150u) & 3u);
                     if (anim != hud.cursor_anim) {
+                        sdl_cursor_state prev = sdl_cursor_snapshot(&hud, opts->session);
                         hud.cursor_anim = anim;
-                        realmrun_redraw_mark_all(&rd);
+                        sdl_cursor_damage(&rd, &hud, opts->session, fb, prev,
+                                          disband_idx >= 0 || g_march.active, use_gpu_cursor,
+                                          can_cursor_only, &cursor_only_dirty);
                     }
                 }
             }
@@ -19010,6 +19118,7 @@ reopen_episode:
                         const int alt = (mod & KMOD_ALT) != 0;
                         const int repeat = ev.key.repeat != 0;
                         const SDL_Keycode sym = ev.key.keysym.sym;
+                        if (sym == SDLK_LEFT || sym == SDLK_RIGHT || sym == SDLK_UP || sym == SDLK_DOWN) { sdl_cam_glide_cancel(); sdl_pan_cancel(); }
                         if (sdl_is_fullscreen_key(sym, ev.key.keysym.mod)) {
                             if (!repeat) sdl_toggle_fullscreen(win);
                             realmrun_redraw_mark_all(&rd);
@@ -19640,6 +19749,8 @@ reopen_episode:
                         break;
                     }
                     case SDL_FINGERDOWN: {
+                        sdl_cam_glide_cancel(); sdl_pan_cancel(); g_stick_mag_active = g_stick_was_active = 0;
+                        touch_last_motion_ms = SDL_GetTicks();
                         if (!opts->session) break;
                         g_last_touch_ms = SDL_GetTicks();
                         if (hud.cursor_visible || g_cursor_visible) {
@@ -19697,6 +19808,10 @@ reopen_episode:
                                 if (touch_dragged) {
                                     int sdx = gx - touch_last_gx;
                                     int sdy = gy - touch_last_gy;
+                                    Uint32 motion_now = SDL_GetTicks(), motion_dt = motion_now - touch_last_motion_ms;
+                                    sdl_cam_glide_cancel();
+                                    if (motion_dt > 0) sdl_pan_velocity(-(float)sdx * 1000.0f / motion_dt, -(float)sdy * 1000.0f / motion_dt);
+                                    touch_last_motion_ms = motion_now;
                                     if (sdx != 0 || sdy != 0) {
                                         realmrun_frontend_session_scroll(opts->session, -sdx, -sdy);
                                         touch_last_gx = gx;
@@ -19709,6 +19824,8 @@ reopen_episode:
                         break;
                     }
                     case SDL_FINGERUP: {
+                        g_ai_touch_ff = 0;
+                        if (touch_dragged && !map_blocked && SDL_GetTicks() - touch_last_motion_ms < 100u) sdl_pan_release();
                         g_last_touch_ms = SDL_GetTicks();
                         if (opts->session && touch_active && !touch_dragged && !touch_long_fired) {
                             g_cursor_visible = 0;
@@ -19727,6 +19844,7 @@ reopen_episode:
                     }
                     case SDL_MOUSEBUTTONUP:
                     case SDL_MOUSEBUTTONDOWN: {
+                        if (ev.type == SDL_MOUSEBUTTONDOWN) { sdl_cam_glide_cancel(); sdl_pan_cancel(); }
                         const int released = ev.type == SDL_MOUSEBUTTONUP;
                         if (ev.button.button == SDL_BUTTON_LEFT &&
                             ev.button.which != SDL_TOUCH_MOUSEID)
@@ -19947,7 +20065,20 @@ reopen_episode:
                         break;
                     }
                     case SDL_MOUSEMOTION:
+                        if (ev.motion.which != SDL_TOUCH_MOUSEID) g_stick_mag_active = g_stick_was_active = 0;
                         if (opts->session && sdl_is_real_mouse_motion(&ev)) {
+                            SDL_Event next_motion;
+                            while (SDL_PeepEvents(&next_motion, 1, SDL_PEEKEVENT,
+                                                  SDL_FIRSTEVENT, SDL_LASTEVENT) == 1 &&
+                                   next_motion.type == SDL_MOUSEMOTION &&
+                                   next_motion.motion.which != SDL_TOUCH_MOUSEID &&
+                                   next_motion.motion.which == ev.motion.which &&
+                                   next_motion.motion.state == ev.motion.state) {
+                                if (SDL_PeepEvents(&next_motion, 1, SDL_GETEVENT,
+                                                   SDL_FIRSTEVENT, SDL_LASTEVENT) != 1)
+                                    break;
+                                ev = next_motion;
+                            }
                             int out_w = 0, out_h = 0;
                             if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0)
                                 SDL_GetWindowSize(win, &out_w, &out_h);
@@ -19957,6 +20088,7 @@ reopen_episode:
                             sdl_scale_win_xy_to_out(win, out_w, out_h, &mwx, &mwy);
                             int gx = 0, gy = 0;
                             int inside_vp = sdl_output_to_game(game_w, game_h, out_w, out_h, mwx, mwy, &gx, &gy);
+                            int was_outside = tip_pointer_outside;
                             tip_pointer_outside = !inside_vp;
                             if (!inside_vp && hud.hover_visible)
                                 realmrun_redraw_mark_all(&rd);
@@ -19965,6 +20097,7 @@ reopen_episode:
                                     abs(gy - rmb_drag_start_y) > 6)
                                     rmb_drag_moved = 1;
                                 if (rmb_drag_moved) {
+                                    sdl_cam_glide_cancel(); sdl_pan_cancel();
                                     hud.hover_visible = 0;
                                     realmrun_frontend_session_scroll(opts->session,
                                         rmb_drag_last_x - gx, rmb_drag_last_y - gy);
@@ -19989,6 +20122,7 @@ reopen_episode:
                             }
                             if (minimap_dragging && (ev.motion.state & SDL_BUTTON_LMASK) &&
                                 !map_blocked && opts->session->scene.map) {
+                                sdl_cam_glide_cancel(); sdl_pan_cancel();
                                 int mx = gx - REALMRUN_HUD_MINIMAP_X;
                                 int my = gy - REALMRUN_HUD_MINIMAP_Y;
                                 if (mx < 0) mx = 0;
@@ -20012,6 +20146,7 @@ reopen_episode:
                                 minimap_dragging = 0;
                             }
                             if (inside_vp) {
+                                sdl_cursor_state prev = sdl_cursor_snapshot(&hud, opts->session);
                                 g_cursor_x = gx;
                                 g_cursor_y = gy;
                                 g_cursor_fx = (float)gx;
@@ -20022,7 +20157,6 @@ reopen_episode:
                                     opts->session, &hud, gx, gy,
                                     map_dst_x, map_dst_y, map_view_w, map_view_h,
                                     map_blocked);
-                                realmrun_redraw_mark_all(&rd);
                                 if (map_blocked) {
                                     realmrun_map_scroll_cancel(&ms, ev_now);
                                     realmrun_map_scroll_pointer_leave(&ms, ev_now);
@@ -20033,6 +20167,10 @@ reopen_episode:
                                 } else {
                                     realmrun_map_scroll_pointer_leave(&ms, ev_now);
                                 }
+                                sdl_cursor_damage(&rd, &hud, opts->session, fb, prev,
+                                    was_outside || minimap_dragging || rmb_drag_moved ||
+                                    disband_idx >= 0 || g_march.active, use_gpu_cursor,
+                                    can_cursor_only, &cursor_only_dirty);
                             } else {
                                 if (g_path_is_hover) {
                                     hud.path_len = 0;
@@ -20049,6 +20187,7 @@ reopen_episode:
                         break;
                     case SDL_RENDER_DEVICE_RESET:
                     case SDL_RENDER_TARGETS_RESET:
+                        frame_presented_once = 0;
                         sdl_reset_framebuffer_texture(&surf);
                         realmrun_redraw_mark_all(&rd);
                         break;
@@ -20057,6 +20196,8 @@ reopen_episode:
                         switch (ev.window.event) {
                         case SDL_WINDOWEVENT_HIDDEN:
                         case SDL_WINDOWEVENT_MINIMIZED:
+                            g_ai_touch_ff = 0;
+                            sdl_cam_glide_cancel(); sdl_pan_cancel(); sdl_cancel_march_interp(&hud); g_stick_mag_active = g_stick_was_active = 0;
                             if (pause_when_hidden) {
                                 realmrun_redraw_set_hidden(&rd, 1);
                                 if (opts->session)
@@ -20079,6 +20220,7 @@ reopen_episode:
                             realmrun_redraw_mark_all(&rd);
                             break;
                         case SDL_WINDOWEVENT_FOCUS_LOST:
+                            g_ai_touch_ff = 0;
                             minimap_dragging = 0;
                             rmb_drag_down = 0;
                             if (opts->session)
@@ -20100,6 +20242,7 @@ reopen_episode:
                         case SDL_WINDOWEVENT_EXPOSED:
                         case SDL_WINDOWEVENT_MAXIMIZED:
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            frame_presented_once = 0;
                             realmrun_redraw_mark_all(&rd); /* window geometry changed */
                             break;
                         default:
@@ -20372,8 +20515,11 @@ reopen_episode:
                  hud.cursor_kind == REALMRUN_HUD_CURSOR_ANVIL)) {
                 uint8_t next_anim = (uint8_t)((SDL_GetTicks() / 150u) & 3u);
                 if (next_anim != hud.cursor_anim) {
+                    sdl_cursor_state prev = sdl_cursor_snapshot(&hud, opts->session);
                     hud.cursor_anim = next_anim;
-                    realmrun_redraw_mark_all(&rd);
+                    sdl_cursor_damage(&rd, &hud, opts->session, fb, prev,
+                                      disband_idx >= 0 || g_march.active, use_gpu_cursor,
+                                      can_cursor_only, &cursor_only_dirty);
                 }
             }
             if (opts->session && opts->session->opened &&
@@ -20422,6 +20568,21 @@ reopen_episode:
         }
         realmrun_redraw_region region;
         realmrun_redraw_take_region(&rd, &region);
+        int out_w, out_h;
+        if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0)
+            SDL_GetWindowSize(win, &out_w, &out_h);
+        int cursor_only_present = !region.full && region.nrects == 0 &&
+                                  cursor_only_dirty && can_cursor_only;
+        if (cursor_only_present && (out_w != last_out_w || out_h != last_out_h)) {
+            cursor_only_present = 0;
+            region.full = 1;
+        }
+        if (cursor_only_present && hud.cursor_x == last_cursor_x && hud.cursor_y == last_cursor_y &&
+            hud.cursor_kind == last_cursor_kind && hud.cursor_anim == last_cursor_anim &&
+            hud.cursor_visible == last_cursor_vis) {
+            cursor_only_dirty = 0;
+            continue;
+        }
 
         /* Session mode: render the current map viewport and the HUD overlay into
          * the indexed framebuffer first (both allocate nothing — D-019), then the
@@ -20429,10 +20590,12 @@ reopen_episode:
         int disband_active = 0;
         int disband_banner_drawn = 0;
         int disband_bx = 0, disband_by = 0, disband_bw = 0, disband_bh = 0;
-        if (opts->session) {
+        if (!cursor_only_present && opts->session) {
             realmrun_frontend_session_render_at(opts->session, fb->pixels,
                                                 game_w, game_h, map_dst_x, map_dst_y);
+            hud.cursor_skip_software = use_gpu_cursor;
             realmrun_hud_render(&hud, opts->session, fb->pixels, game_w, game_h, game_w);
+            hud.cursor_skip_software = 0;
             int net_wait = (net.mode != REALMRUN_NET_NONE && opts->session->opened &&
                             opts->session->session.game.current != (int)net.local_side);
             Uint32 banner_now = SDL_GetTicks();
@@ -20509,13 +20672,10 @@ reopen_episode:
             }
         }
 
-        int out_w, out_h;
-        if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0)
-            SDL_GetWindowSize(win, &out_w, &out_h);
-
-        SDL_Rect dst;
-        sdl_compute_present_dst(game_w, game_h, out_w, out_h,
-                                g_active_options.scale_mode, &dst);
+        SDL_Rect dst = last_dst;
+        if (!cursor_only_present)
+            sdl_compute_present_dst(game_w, game_h, out_w, out_h,
+                                    g_active_options.scale_mode, &dst);
 
         int banner_visible = disband_banner_drawn &&
             disband_bx >= 0 && disband_by >= 0 &&
@@ -20565,18 +20725,20 @@ reopen_episode:
             uploads++;
         }
 
-        int viewer_side = sdl_observe_side_panels(opts->session, &net);
-        int panels_shown = opts->session && opts->session->opened &&
+        int viewer_side = cursor_only_present ? last_viewer_side : sdl_observe_side_panels(opts->session, &net);
+        int panels_shown = cursor_only_present ? last_panels_shown : opts->session && opts->session->opened &&
                            sdl_side_panels_visible(out_w, out_h, &dst, NULL, NULL, NULL);
         g_setup_prev_valid = 0;
         if (!upload_ok) xbr_full = 1;
-        SDL_Texture *frame_tex = sdl_frame_texture(ren, surf.tex, fb, xbr_dirty, xbr_ndirty, xbr_full, 2);
+        SDL_Texture *frame_tex = cursor_only_present ? last_frame_tex :
+            sdl_frame_texture(ren, surf.tex, fb, xbr_dirty, xbr_ndirty, xbr_full, 2);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         int clear_rc = SDL_RenderClear(ren);
         int full_curved = 0, copy_rc = -1;
         /* Full-width curvature requires visible panels; otherwise pillarboxes are black
          * and sdl_copy_frame curves the standalone viewport as a 4:3 tube. */
-        if (clear_rc == 0 && panels_shown && realmrun_options_display_curved(&g_active_options) &&
+        if (clear_rc == 0 && (!cursor_only_present || last_full_curved) &&
+            panels_shown && realmrun_options_display_curved(&g_active_options) &&
             g_rotation == REALMRUN_ROT_0) {
             int gpu_panel_dirty = 0;
             if (!sdl_renderer_is_software(ren) && !sdl_curved_geom_in_cooldown(ren, 0) &&
@@ -20637,11 +20799,64 @@ reopen_episode:
                                      sw_full, 2, !panels_drawn);
             sdl_draw_crt_scanlines(ren, &dst, g_active_options.crt_scanlines);
         }
+        int cursor_failed = use_gpu_cursor && hud.cursor_visible &&
+                            (g_curved_sw || !sdl_draw_gpu_cursor(ren, &hud, fb, &dst));
+        if (cursor_failed) {
+            if (!g_curved_sw) g_gpu_cursor_failed_ren = ren;
+            frame_presented_once = 0;
+            cursor_only_dirty = 0;
+            realmrun_redraw_mark_all(&rd);
+            int x, y;
+            if (g_curved_presented && g_curved_mesh_valid && g_curved_frame.w > 0 &&
+                g_curved_frame.h > 0 && g_curved_dst.w > 0 && g_curved_dst.h > 0) {
+                rr_rect frame = {g_curved_frame.x, g_curved_frame.y, g_curved_frame.w, g_curved_frame.h};
+                float px, py;
+                float cx = g_curved_dst.x + hud.cursor_x * (float)g_curved_dst.w / fb->w;
+                float cy = g_curved_dst.y + hud.cursor_y * (float)g_curved_dst.h / fb->h;
+                rr_curved_project(2.f * (cx - frame.x) / frame.w - 1.f,
+                                  2.f * (cy - frame.y) / frame.h - 1.f, &frame, &px, &py, NULL);
+                x = (int)lroundf(px); y = (int)lroundf(py);
+            } else {
+                x = dst.x + (int)((int64_t)hud.cursor_x * dst.w / fb->w);
+                y = dst.y + (int)((int64_t)hud.cursor_y * dst.h / fb->h);
+            }
+            uint8_t idx = hud.gold_idx ? hud.gold_idx : hud.ink;
+            const uint8_t *rgb = fb->palette + 3u * idx;
+            SDL_Rect horizontal = {x - 4, y, 9, 1}, vertical = {x, y - 4, 1, 9};
+            SDL_SetRenderDrawColor(ren, rgb[0], rgb[1], rgb[2], 255);
+            SDL_RenderFillRect(ren, &horizontal);
+            SDL_RenderFillRect(ren, &vertical);
+        }
         int flush_rc = 0;
 #if SDL_VERSION_ATLEAST(2, 0, 10)
         flush_rc = SDL_RenderFlush(ren);
 #endif
         SDL_RenderPresent(ren);
+        cursor_only_dirty = 0;
+        last_cursor_x = hud.cursor_x;
+        last_cursor_y = hud.cursor_y;
+        last_cursor_kind = hud.cursor_kind;
+        last_cursor_anim = hud.cursor_anim;
+        last_cursor_vis = hud.cursor_visible;
+        frame_presented_once = !cursor_failed && copy_rc == 0 && clear_rc == 0 && upload_ok && flush_rc == 0;
+        if (cursor_only_present) {
+            if (!frame_presented_once || full_curved != last_full_curved)
+                frame_presented_once = 0;
+            continue;
+        }
+        last_drop_gen = g_tex_drop_gen;
+        last_frame_tex = frame_tex;
+        last_dst = dst;
+        last_out_w = out_w;
+        last_out_h = out_h;
+        last_panels_shown = panels_shown;
+        last_viewer_side = viewer_side;
+        last_full_curved = full_curved;
+        last_display_mode = g_active_options.display_mode;
+        last_scale_mode = g_active_options.scale_mode;
+        last_crt = g_active_options.crt_scanlines;
+        last_side_panels = g_active_options.side_panels;
+        last_rot = g_rotation;
         /* Intentional SDL2 API boundary (matching disband_idx below): SDL_RenderPresent()
          * returns void with no swap-status contract; window visibility plus upload/clear/copy/flush
          * status is the complete observable presentation check available in SDL2. */
@@ -20730,6 +20945,7 @@ reopen_episode:
     realmrun_pcx_free(&but_main_art);
     realmrun_pcx_free(&mvarrow_art);
     realmrun_pcx_free(&cursors_art);
+    sdl_reset_episode_visual_state();
     realmrun_pcx_free(&ship_art);
     realmrun_pcx_free(&g_dlg_cmbt_art);
     realmrun_pcx_free(&g_cmbtpics_art);

@@ -423,8 +423,22 @@ static void render_city_sprite(const fb_target *t, const realmrun_map_sprites *s
     #undef S_PX
 }
 
+static int64_t tile_floor(int64_t px, long tile_px)
+{
+    return px / tile_px - (px % tile_px < 0);
+}
+
 void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
                          uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y)
+{
+    if (!v) return;
+    realmrun_map_render_clipped(v, scene, fb, fb_w, fb_h, dst_x, dst_y,
+                                dst_x, dst_y, v->view_w, v->view_h);
+}
+
+void realmrun_map_render_clipped(realmrun_map_view *v, const realmrun_map_scene *scene,
+                                 uint8_t *fb, int fb_w, int fb_h, int dst_x, int dst_y,
+                                 int clip_x, int clip_y, int clip_w, int clip_h)
 {
     if (!v || !scene || !scene->map || !fb || fb_w <= 0 || fb_h <= 0) return;
     const realmrun_map *map = scene->map;
@@ -434,34 +448,44 @@ void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
             ? scene->sprites
             : NULL;
 
-    /* Clip box = viewport rect ∩ framebuffer. */
+    /* Keep right and bottom edges wide until the intersection is known to fit. */
     fb_target t;
     t.fb = fb;
     t.fb_w = fb_w;
     t.fb_h = fb_h;
     t.x0 = dst_x > 0 ? dst_x : 0;
     t.y0 = dst_y > 0 ? dst_y : 0;
-    t.x1 = dst_x + v->view_w < fb_w ? dst_x + v->view_w : fb_w;
-    t.y1 = dst_y + v->view_h < fb_h ? dst_y + v->view_h : fb_h;
-    t.x0_view = dst_x;
-    t.y0_view = dst_y;
-    if (t.x1 <= t.x0 || t.y1 <= t.y0) {
+    if (clip_x > t.x0) t.x0 = clip_x;
+    if (clip_y > t.y0) t.y0 = clip_y;
+    int64_t x1 = (int64_t)dst_x + v->view_w;
+    int64_t y1 = (int64_t)dst_y + v->view_h;
+    int64_t clip_x1 = (int64_t)clip_x + clip_w;
+    int64_t clip_y1 = (int64_t)clip_y + clip_h;
+    if (clip_x1 < x1) x1 = clip_x1;
+    if (clip_y1 < y1) y1 = clip_y1;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+    if (x1 <= t.x0 || y1 <= t.y0) {
         v->dirty = 0;
         return;
     }
 
-    /* Clear the viewport to the background. */
-    fb_fill(&t, dst_x, dst_y, v->view_w, v->view_h, v->bg_color);
+    t.x1 = (int)x1;
+    t.y1 = (int)y1;
+    t.x0_view = dst_x;
+    t.y0_view = dst_y;
+    fb_fill(&t, t.x0, t.y0, t.x1 - t.x0, t.y1 - t.y0, v->bg_color);
 
     /* Visible tile range. */
-    long tx0 = v->scroll_x / tpx;
-    long ty0 = v->scroll_y / tpx;
-    long tx1 = (v->scroll_x + v->view_w - 1) / tpx;
-    long ty1 = (v->scroll_y + v->view_h - 1) / tpx;
+    int64_t tx0 = tile_floor((int64_t)t.x0 - dst_x + v->scroll_x, tpx);
+    int64_t ty0 = tile_floor((int64_t)t.y0 - dst_y + v->scroll_y, tpx);
+    int64_t tx1 = tile_floor((int64_t)t.x1 - 1 - dst_x + v->scroll_x, tpx);
+    int64_t ty1 = tile_floor((int64_t)t.y1 - 1 - dst_y + v->scroll_y, tpx);
     if (tx0 < 0) tx0 = 0;
     if (ty0 < 0) ty0 = 0;
     if (tx1 >= map->width) tx1 = (long)map->width - 1;
     if (ty1 >= map->height) ty1 = (long)map->height - 1;
+    if (tx0 > tx1 || ty0 > ty1) goto draw_overlays;
 
     for (long strip_tx0 = tx0; strip_tx0 <= tx1; strip_tx0 += 256) {
         long strip_tx1 = strip_tx0 + 255;
@@ -584,6 +608,7 @@ void realmrun_map_render(realmrun_map_view *v, const realmrun_map_scene *scene,
         }
     }
 
+draw_overlays:
     if (sp) {
         /* Sites (SITES/<tag>.PCX: 96x192 sheet; intact 48x48 is at (0,0,48,48),
          * razed/pillaged 48x48 is at (48,0,48,48); rec[144] is authoritative slot 0..7) */

@@ -87,6 +87,8 @@ typedef struct {
     int win_maximized;
     int display_mode;
     int side_panels;
+    int vsync;
+    int smooth_motion;
 } realmrun_options;
 
 void realmrun_options_default(realmrun_options *o);

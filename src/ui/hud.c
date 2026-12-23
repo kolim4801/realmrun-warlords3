@@ -1887,6 +1887,8 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                     case 6: opt->autosave = (opt->autosave + d + REALMRUN_AUTOSAVE_COUNT) % REALMRUN_AUTOSAVE_COUNT; break;
                     case 7: opt->w3cp_core ^= 1; break;
                     case 8: opt->w3cp_tweaks ^= 1; break;
+                    case 9: opt->smooth_motion ^= 1; break;
+                    case 10: opt->vsync ^= 1; break;
                     default: break;
                     }
                 } else {
@@ -4316,8 +4318,24 @@ static void hud_render_stacks(const realmrun_hud_view_model *hud,
         /* Projection & viewport culling (§3.2). */
         int px = (int)((int64_t)s->x * tile_px) - (int)v->scroll_x + hud->map_dst_x;
         int py = (int)((int64_t)s->y * tile_px) - (int)v->scroll_y + hud->map_dst_y;
-        if (px + tile_px <= vp_x0 || px >= vp_x1 ||
-            py + tile_px <= vp_y0 || py >= vp_y1) {
+        int origin_x = 0, origin_y = 0;
+        const hud_fb *stack_fb = fb;
+        hud_fb clipped;
+        if (hud->march_interp_active && i == hud->march_interp_stack) {
+            px += hud->march_interp_ox;
+            py += hud->march_interp_oy;
+            /* Clip the shifted artwork itself, including sprite and flag overhang. */
+            origin_x = vp_x0;
+            origin_y = vp_y0;
+            clipped = (hud_fb){
+                fb->pixels + (size_t)vp_y0 * fb->pitch + vp_x0,
+                vp_x1 - vp_x0, vp_y1 - vp_y0, fb->pitch
+            };
+            px -= origin_x;
+            py -= origin_y;
+            stack_fb = &clipped;
+        } else if (px + tile_px <= vp_x0 || px >= vp_x1 ||
+                   py + tile_px <= vp_y0 || py >= vp_y1) {
             continue;
         }
 
@@ -4409,23 +4427,23 @@ static void hud_render_stacks(const realmrun_hud_view_model *hud,
                 int sy = ((int)u_art->width >= 177 && (int)u_art->height >= 196)
                              ? (1 + anim * 49)
                              : 161;
-                hud_fb_blit_sub(fb, px, py, u_art, sx, sy, 48, 48, u_lut, u_key);
+                hud_fb_blit_sub(stack_fb, px, py, u_art, sx, sy, 48, 48, u_lut, u_key);
             }
             if (is_sel) {
                 uint8_t brk = hud->gold_idx ? hud->gold_idx : hud->ink;
                 int arm = 8;
                 /* Top-left */
-                hud_fb_fill(fb, px, py, arm, 2, brk);
-                hud_fb_fill(fb, px, py, 2, arm, brk);
+                hud_fb_fill(stack_fb, px, py, arm, 2, brk);
+                hud_fb_fill(stack_fb, px, py, 2, arm, brk);
                 /* Top-right */
-                hud_fb_fill(fb, px + tile_px - arm, py, arm, 2, brk);
-                hud_fb_fill(fb, px + tile_px - 2, py, 2, arm, brk);
+                hud_fb_fill(stack_fb, px + tile_px - arm, py, arm, 2, brk);
+                hud_fb_fill(stack_fb, px + tile_px - 2, py, 2, arm, brk);
                 /* Bottom-left */
-                hud_fb_fill(fb, px, py + tile_px - 2, arm, 2, brk);
-                hud_fb_fill(fb, px, py + tile_px - arm, 2, arm, brk);
+                hud_fb_fill(stack_fb, px, py + tile_px - 2, arm, 2, brk);
+                hud_fb_fill(stack_fb, px, py + tile_px - arm, 2, arm, brk);
                 /* Bottom-right */
-                hud_fb_fill(fb, px + tile_px - arm, py + tile_px - 2, arm, 2, brk);
-                hud_fb_fill(fb, px + tile_px - 2, py + tile_px - arm, 2, arm, brk);
+                hud_fb_fill(stack_fb, px + tile_px - arm, py + tile_px - 2, arm, 2, brk);
+                hud_fb_fill(stack_fb, px + tile_px - 2, py + tile_px - arm, 2, arm, brk);
             }
             int count = 0;
             for (int j = 0; j < REALMRUN_STACK_POOL; j++) {
@@ -4443,10 +4461,11 @@ static void hud_render_stacks(const realmrun_hud_view_model *hud,
             if (f_art && f_art->pixels && f_art->width >= 145 && f_art->height >= 83) {
                 int fx = 1 + (count - 1) * 18;
                 int fy = is_sel ? 19 : 1;
-                hud_fb_blit_sub(fb, px - 2, py - 2, f_art, fx, fy, 17, 17, f_lut, f_key);
+                hud_fb_blit_sub(stack_fb, px - 2, py - 2, f_art, fx, fy, 17, 17, f_lut, f_key);
             }
             if (s->defending)
-                hud_draw_defending_badge(hud, fb, px, py, tile_px, vp_x0, vp_y0, vp_x1, vp_y1);
+                hud_draw_defending_badge(hud, fb, px + origin_x, py + origin_y, tile_px,
+                                         vp_x0, vp_y0, vp_x1, vp_y1);
             continue;
         }
 
@@ -4454,30 +4473,30 @@ static void hud_render_stacks(const realmrun_hud_view_model *hud,
             int ms = tile_px >= 6 ? tile_px - 2 : tile_px;
             int mx = px + (tile_px - ms) / 2;
             int my = py + (tile_px - ms) / 2;
-            hud_fb_fill(fb, mx, my, ms, ms, colour);
+            hud_fb_fill(stack_fb, mx, my, ms, ms, colour);
             if (ms >= 3)
-                hud_fb_frame(fb, mx, my, ms, ms, hud->frame);
+                hud_fb_frame(stack_fb, mx, my, ms, ms, hud->frame);
             if (ms >= 4)
-                hud_fb_fill(fb, mx + 1, my + ms - 2, ms - 2, 1, mp_col);
+                hud_fb_fill(stack_fb, mx + 1, my + ms - 2, ms - 2, 1, mp_col);
         } else {
             int ms = tile_px - 4;
             if (ms < 12) ms = 12;
             if (ms > 20) ms = 20;
             int mx = px + (tile_px - ms) / 2;
             int my = py + (tile_px - ms) / 2;
-            hud_fb_fill(fb, mx, my, ms, ms, colour);
-            hud_fb_frame(fb, mx, my, ms, ms, hud->frame);
+            hud_fb_fill(stack_fb, mx, my, ms, ms, colour);
+            hud_fb_frame(stack_fb, mx, my, ms, ms, hud->frame);
 
             int count = s->count;
             if (count > REALMRUN_STACK_MAX_UNITS)
                 count = REALMRUN_STACK_MAX_UNITS;
             if (count <= 4) {
-                hud_draw_pips(fb, mx + 2, my + 3, ms - 4, count, hud->ink, hud->frame);
+                hud_draw_pips(stack_fb, mx + 2, my + 3, ms - 4, count, hud->ink, hud->frame);
             } else {
-                hud_draw_pips(fb, mx + 2, my + 2, ms - 4, 4, hud->ink, hud->frame);
-                hud_draw_pips(fb, mx + 2, my + 6, ms - 4, count - 4, hud->ink, hud->frame);
+                hud_draw_pips(stack_fb, mx + 2, my + 2, ms - 4, 4, hud->ink, hud->frame);
+                hud_draw_pips(stack_fb, mx + 2, my + 6, ms - 4, count - 4, hud->ink, hud->frame);
             }
-            hud_fb_fill(fb, mx + 1, my + ms - 2, ms - 2, 1, mp_col);
+            hud_fb_fill(stack_fb, mx + 1, my + ms - 2, ms - 2, 1, mp_col);
         }
 
         /* Selected-stack corner brackets (§3.5). */
@@ -4486,20 +4505,21 @@ static void hud_render_stacks(const realmrun_hud_view_model *hud,
             if (arm > 3) arm = 3;
             if (arm < 1) arm = 1;
             /* Top-left */
-            hud_fb_fill(fb, px, py, arm, 1, hud->ink);
-            hud_fb_fill(fb, px, py, 1, arm, hud->ink);
+            hud_fb_fill(stack_fb, px, py, arm, 1, hud->ink);
+            hud_fb_fill(stack_fb, px, py, 1, arm, hud->ink);
             /* Top-right */
-            hud_fb_fill(fb, px + tile_px - arm, py, arm, 1, hud->ink);
-            hud_fb_fill(fb, px + tile_px - 1, py, 1, arm, hud->ink);
+            hud_fb_fill(stack_fb, px + tile_px - arm, py, arm, 1, hud->ink);
+            hud_fb_fill(stack_fb, px + tile_px - 1, py, 1, arm, hud->ink);
             /* Bottom-left */
-            hud_fb_fill(fb, px, py + tile_px - 1, arm, 1, hud->ink);
-            hud_fb_fill(fb, px, py + tile_px - arm, 1, arm, hud->ink);
+            hud_fb_fill(stack_fb, px, py + tile_px - 1, arm, 1, hud->ink);
+            hud_fb_fill(stack_fb, px, py + tile_px - arm, 1, arm, hud->ink);
             /* Bottom-right */
-            hud_fb_fill(fb, px + tile_px - arm, py + tile_px - 1, arm, 1, hud->ink);
-            hud_fb_fill(fb, px + tile_px - 1, py + tile_px - arm, 1, arm, hud->ink);
+            hud_fb_fill(stack_fb, px + tile_px - arm, py + tile_px - 1, arm, 1, hud->ink);
+            hud_fb_fill(stack_fb, px + tile_px - 1, py + tile_px - arm, 1, arm, hud->ink);
         }
         if (s->defending)
-            hud_draw_defending_badge(hud, fb, px, py, tile_px, vp_x0, vp_y0, vp_x1, vp_y1);
+            hud_draw_defending_badge(hud, fb, px + origin_x, py + origin_y, tile_px,
+                                     vp_x0, vp_y0, vp_x1, vp_y1);
     }
     }
 
@@ -5613,7 +5633,7 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
         {
             "Master Volume", "SFX Volume", "Music Volume", "Game Speed",
             "AI Turn Speed", "Combat Display", "Auto-Save",
-            "W3CP Core Bug Fixes", "W3CP Balance Tweaks"
+            "W3CP Core Bug Fixes", "W3CP Balance Tweaks", "Smooth Motion", "VSync"
         }, {
             "Display Scaling", "CRT Scanlines", "Tactical Tile Grid",
             "Move Path Arrows", "Edge Map Scroll", "Mute When Unfocused",
@@ -5651,7 +5671,8 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
         }
     };
     const int toggles[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_ROW_COUNT] = {
-        { [7] = opt->w3cp_core, [8] = opt->w3cp_tweaks },
+        { [7] = opt->w3cp_core, [8] = opt->w3cp_tweaks,
+          [9] = opt->smooth_motion, [10] = opt->vsync },
         { 0, opt->crt_scanlines, opt->show_grid, opt->show_arrows, opt->edge_scroll,
           opt->mute_unfocused, opt->end_turn_confirm, opt->hover_tooltips,
           [10] = opt->side_panels }
@@ -8391,19 +8412,17 @@ static void hud_render_hover_tooltip(const realmrun_hud_view_model *hud,
         hud_draw_text(&text, 0, 16, second, hud->white_idx);
 }
 
-static void hud_render_cursor(const realmrun_hud_view_model *hud,
-                              const hud_fb *fb)
+void realmrun_hud_cursor_geom(uint8_t cursor_kind, uint8_t cursor_anim,
+                              int *out_cell_x, int *out_cell_y,
+                              int *out_hx, int *out_hy)
 {
-    if (!hud || !fb || !hud->cursor_visible)
-        return;
-
-    int anim = hud->cursor_anim & 3;
+    int anim = cursor_anim & 3;
     int col = 0;
     int row = 0;
     int hx = 0;
     int hy = 0;
 
-    switch (hud->cursor_kind) {
+    switch (cursor_kind) {
     case REALMRUN_HUD_CURSOR_HAND:
         col = 0; row = 1; hx = 6; hy = 0;
         break;
@@ -8431,12 +8450,24 @@ static void hud_render_cursor(const realmrun_hud_view_model *hud,
         break;
     }
 
-    int dx = hud->cursor_x - hx;
-    int dy = hud->cursor_y - hy;
+    if (out_cell_x) *out_cell_x = col * 32;
+    if (out_cell_y) *out_cell_y = row * 25;
+    if (out_hx) *out_hx = hx;
+    if (out_hy) *out_hy = hy;
+}
+
+static void hud_render_cursor(const realmrun_hud_view_model *hud,
+                              const hud_fb *fb)
+{
+    if (!hud || hud->cursor_skip_software || !fb || !hud->cursor_visible)
+        return;
+
     if (hud->cursors_art && hud->cursors_art->pixels &&
         hud->cursors_art->width >= 288 && hud->cursors_art->height >= 200) {
-        hud_fb_blit_sub(fb, dx, dy, hud->cursors_art,
-                        col * 32, row * 25, 32, 25,
+        int src_x, src_y, hx, hy;
+        realmrun_hud_cursor_geom(hud->cursor_kind, hud->cursor_anim, &src_x, &src_y, &hx, &hy);
+        hud_fb_blit_sub(fb, hud->cursor_x - hx, hud->cursor_y - hy, hud->cursors_art,
+                        src_x, src_y, 32, 25,
                         hud->cursors_lut, hud->cursors_key);
     } else {
         uint8_t col_idx = hud->gold_idx ? hud->gold_idx : hud->ink;

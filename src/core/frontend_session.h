@@ -182,6 +182,22 @@ typedef struct realmrun_frontend_session {
     realmrun_map_view    view;         /* scroll/zoom state */
     uint8_t              palette[768]; /* display palette (768 = 256*RGB) */
 
+    /* Persistent viewport terrain cache (zero per-frame alloc; D-019). */
+    uint8_t *terrain_cache;
+    size_t   terrain_cache_cap;
+    int      tc_valid;
+    int      tc_w;
+    int      tc_h;
+    int      tc_sprites_hidden;
+    long     tc_scroll_x;
+    long     tc_scroll_y;
+    unsigned tc_tile_px;
+    unsigned tc_anim_tick;
+    int      tc_shade_areas;
+    uint64_t tc_scene_sig;
+    const realmrun_map *tc_map;
+    const realmrun_map_sprites *tc_sprites;
+
     realmrun_path_scratch scratch;     /* AI working block; .buf NULL => allocating fallback */
 
     /* Game-data pools (T-M5-05 audit item 2): heap-allocated at open when
@@ -303,6 +319,11 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
 
 /* Release every owned resource and zero `fs` (safe on a zeroed/never-opened fs). */
 void realmrun_frontend_session_close(realmrun_frontend_session *fs);
+
+/* Call after mutating map->cells, terrcol->data, or placement records in place
+ * without replacing their pointers or setting view.dirty on a stationary frame.
+ * This avoids an O(map size) scan on every scroll frame. */
+void realmrun_frontend_session_invalidate_terrain(realmrun_frontend_session *fs);
 
 /* (Re)size the map viewport to `view_w` x `view_h` framebuffer pixels, keeping
  * the scroll clamped. Call once the platform layer knows its framebuffer size
