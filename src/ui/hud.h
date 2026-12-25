@@ -561,6 +561,7 @@ typedef struct {
     char spell_cast_notice[32];
 
     /* Redraw integration */
+    uint8_t render_map_only;
     realmrun_redraw *redraw;  /* borrowed dirty-rect scheduler */
     uint64_t marks;           /* count of dirty rects emitted (for tests) */
     const realmrun_text_renderer *text_ren; /* optional TTF text renderer */

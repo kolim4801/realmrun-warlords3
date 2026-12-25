@@ -97,7 +97,8 @@ static void line_masks(unsigned masks[9][4], int factor)
 
 static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
                           int w, int h, uint8_t *dst, int factor,
-                          int rx, int ry, int rw, int rh)
+                          int rx, int ry, int rw, int rh,
+                          int local, int32_t *scratch, size_t scratch_cap)
 {
     if (!src || !dst || w <= 0 || h <= 0 || (factor != 2 && factor != 3)
         || (size_t)w > SIZE_MAX/4/factor/factor/h)
@@ -114,7 +115,19 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
         || (size_t)pitch > (size_t)PTRDIFF_MAX / (size_t)rows) return 0;
     size_t count = (size_t)pitch * (size_t)rows;
     int32_t *luma = luma_stack;
-    if (count > 4096) {
+    int32_t *allocated = NULL;
+    uint32_t pal_rgba_local[256];
+    int32_t pal_luma_local[256];
+    uint32_t *pal_rgba = local ? pal_rgba_local : g_xbr_pal_rgba;
+    int32_t *pal_luma = local ? pal_luma_local : g_xbr_pal_luma;
+    if (local && scratch) {
+        if (scratch_cap < count) return 0;
+        luma = scratch;
+    } else if (local && count > 4096) {
+        allocated = malloc(count * sizeof *allocated);
+        if (!allocated) return 0;
+        luma = allocated;
+    } else if (!local && count > 4096) {
         if (count > g_xbr_luma_cap) {
             int32_t *new_luma = realloc(g_xbr_luma, count * sizeof *new_luma);
             if (!new_luma) return 0;
@@ -123,19 +136,21 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
         }
         luma = g_xbr_luma;
     }
-    if (pal && (!g_xbr_pal_valid || memcmp(pal, g_xbr_pal_src, 768) != 0)) {
+    if (pal && (local || !g_xbr_pal_valid || memcmp(pal, g_xbr_pal_src, 768) != 0)) {
         for (int i = 0; i < 256; ++i) {
-            g_xbr_pal_rgba[i] = xbr_pack_opaque(pal + 3*i);
-            g_xbr_pal_luma[i] = xbr_luma(pal + 3*i);
+            pal_rgba[i] = xbr_pack_opaque(pal + 3*i);
+            pal_luma[i] = xbr_luma(pal + 3*i);
         }
-        memcpy(g_xbr_pal_src, pal, 768);
-        g_xbr_pal_valid = 1;
+        if (!local) {
+            memcpy(g_xbr_pal_src, pal, 768);
+            g_xbr_pal_valid = 1;
+        }
     }
     for (ptrdiff_t j = 0; j < rows; ++j) {
         size_t row = (size_t)clamp(y0+j-2, h)*w;
         for (ptrdiff_t i = 0; i < pitch; ++i) {
             size_t pos = row + clamp(x0+i-2, w);
-            luma[j*pitch+i] = pal ? g_xbr_pal_luma[src[pos]]
+            luma[j*pitch+i] = pal ? pal_luma[src[pos]]
                                     : xbr_luma(src + 4*pos);
         }
     }
@@ -151,7 +166,7 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
             int32_t e = *p;
             size_t pos = (size_t)y*w+x;
             const uint8_t *pixel = src + (pal ? pos : 4*pos);
-            uint32_t center = pal ? g_xbr_pal_rgba[*pixel] : xbr_pack_opaque(pixel);
+            uint32_t center = pal ? pal_rgba[*pixel] : xbr_pack_opaque(pixel);
             uint8_t *out = dst + (size_t)y*factor*stride + 4*(size_t)x*factor;
             if (e == p[1] && e == p[-1] && e == p[pitch] && e == p[-pitch]) {
                 uint32_t px = center;
@@ -176,7 +191,7 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
                 int pick = dr <= ds ? k : next;
                 delta[k+1] = dr <= ds ? dr : ds;
                 /* CORNER_A rejects outward samples at clamped edges. */
-                color[k+1] = pal ? g_xbr_pal_rgba[pixel[pixels[pick]]]
+                color[k+1] = pal ? pal_rgba[pixel[pixels[pick]]]
                                  : xbr_pack_opaque(pixel + 4*pixels[pick]);
             }
             xbr_store_rgba(out,     xbr_subpixel(masks[0], rule, delta, color));
@@ -197,13 +212,14 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
             }
         }
     }
+    free(allocated);
     return 1;
 }
 
 int realmrun_xbr_scale_rect(const uint8_t *src, int w, int h, uint8_t *dst,
                             int factor, int rx, int ry, int rw, int rh)
 {
-    return xbr_scale_rect(src, NULL, w, h, dst, factor, rx, ry, rw, rh);
+    return xbr_scale_rect(src, NULL, w, h, dst, factor, rx, ry, rw, rh, 0, NULL, 0);
 }
 
 int realmrun_xbr_scale_indexed_rect(const uint8_t *idx_src, const uint8_t pal[768],
@@ -211,7 +227,17 @@ int realmrun_xbr_scale_indexed_rect(const uint8_t *idx_src, const uint8_t pal[76
                                     int rx, int ry, int rw, int rh)
 {
     if (!pal) return 0;
-    return xbr_scale_rect(idx_src, pal, w, h, dst, factor, rx, ry, rw, rh);
+    return xbr_scale_rect(idx_src, pal, w, h, dst, factor, rx, ry, rw, rh, 0, NULL, 0);
+}
+
+int realmrun_xbr_scale_indexed_rect_scratch(const uint8_t *idx_src, const uint8_t pal[768],
+                                            int w, int h, uint8_t *dst, int factor,
+                                            int rx, int ry, int rw, int rh,
+                                            int32_t *luma_buf, size_t luma_cap)
+{
+    if (!pal) return 0;
+    return xbr_scale_rect(idx_src, pal, w, h, dst, factor, rx, ry, rw, rh,
+                          1, luma_buf, luma_cap);
 }
 
 int realmrun_xbr_scale(const uint8_t *src, int w, int h, uint8_t *dst, int factor)

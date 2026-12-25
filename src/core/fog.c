@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "fog.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Atomic uint64_t g_next_fog_id = 1u;
 
 static uint8_t *explored_bits(const realmrun_fog *f, int side)
 {
@@ -58,6 +61,8 @@ realmrun_err realmrun_fog_init(realmrun_fog *f, int side_count,
         realmrun_fog_free(f);
         return REALMRUN_E_NOMEM;
     }
+    f->id = atomic_fetch_add_explicit(&g_next_fog_id, 1u, memory_order_relaxed);
+    f->gen = 1u;
     return REALMRUN_OK;
 }
 
@@ -73,6 +78,7 @@ void realmrun_fog_free(realmrun_fog *f)
 void realmrun_fog_begin_turn(realmrun_fog *f, int side)
 {
     if (!f || !f->bits || side < 0 || side >= f->side_count) return;
+    f->gen++;
     uint8_t *vis_side = visible_bits(f, side);
     memset(vis_side, 0, f->stride);
     if (!f->ally_matrix || !f->own_bits) {
@@ -178,6 +184,7 @@ void realmrun_fog_reveal_own(realmrun_fog *f, int side,
                              unsigned cx, unsigned cy, unsigned r)
 {
     if (!f || !f->own_bits || side < 0 || side >= f->side_count) return;
+    f->gen++;
     reveal_square(f, own_explored_bits(f, side), own_visible_bits(f, side), cx, cy, r);
 }
 
@@ -185,6 +192,7 @@ void realmrun_fog_reveal(realmrun_fog *f, int side,
                          unsigned cx, unsigned cy, unsigned r)
 {
     if (!f || !f->bits || side < 0 || side >= f->side_count) return;
+    f->gen++;
     reveal_square(f, explored_bits(f, side), visible_bits(f, side), cx, cy, r);
     realmrun_fog_reveal_own(f, side, cx, cy, r);
     if (f->ally_matrix) {
@@ -201,6 +209,7 @@ void realmrun_fog_share(realmrun_fog *f, int dst_side, int src_side)
     if (!f || !f->bits || dst_side < 0 || dst_side >= f->side_count ||
         src_side < 0 || src_side >= f->side_count || dst_side == src_side)
         return;
+    f->gen++;
     if (f->ally_matrix)
         f->ally_matrix[(size_t)dst_side * (size_t)f->side_count + (size_t)src_side] = 1u;
 
@@ -224,6 +233,7 @@ void realmrun_fog_sync_allies(realmrun_fog *f, const uint8_t *ally_matrix, int s
         (size_t)side_count > SIZE_MAX / (size_t)side_count)
         return;
 
+    f->gen++;
     for (int a = 0; a < side_count; a++) {
         uint8_t *dst_explored = explored_bits(f, a);
         const uint8_t *src_explored = own_explored_bits(f, a);

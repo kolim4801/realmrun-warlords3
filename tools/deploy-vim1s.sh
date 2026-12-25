@@ -24,7 +24,7 @@ case "$mode" in
         rsync -az --delete --exclude 'build-*' --exclude '.git' --exclude 'gamedata' ./ "${target}:~/${remote_src}/"
         ssh "$target" "
             cd ~/${remote_src} &&
-            cmake -S . -B build-vim1s -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel &&
+            cmake -S . -B build-vim1s -G Ninja -DCMAKE_BUILD_TYPE=Release -DREALMRUN_TUNE_A35=ON &&
             cmake --build build-vim1s &&
             ctest --test-dir build-vim1s --output-on-failure"
         ;;

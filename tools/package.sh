@@ -272,7 +272,7 @@ for arch in $arch_list; do
 
 1. Verify archive integrity:
    sha256sum -c --ignore-missing SHA256SUMS
-   (Note: GPG release signing remains open; requires the maintainer's key.)
+   (Note: GPG release signing remains open; requires Ziji's key.)
 2. Unpack the release archive:
    tar xzf realmrun-<version>-linux-<arch>.tar.gz
    cd realmrun-<version>-linux-<arch>
@@ -310,7 +310,7 @@ done
   done )
 echo "package: wrote $out/SHA256SUMS"
 echo "package: Install-on-device instructions (archive README.md):"
-echo "  1. sha256sum -c --ignore-missing SHA256SUMS (GPG release signing open; requires the maintainer's key)"
+echo "  1. sha256sum -c --ignore-missing SHA256SUMS (GPG release signing open; requires Ziji's key)"
 echo "  2. tar xzf realmrun-<version>-linux-<arch>.tar.gz"
 echo "  3. cd realmrun-<version>-linux-<arch> && ./bin/realmrun-probe"
 echo "package: OK"

@@ -210,6 +210,7 @@ static void fog_begin_turn_preserving_allied_legacy(realmrun_game *g, int side)
         for (size_t i = row * st; i < (row + 1u) * st; i++)
             vis[i] |= g->legacy_vis[i];
     }
+    f->gen++;
 }
 
 void realmrun_game_refresh_side_fog(realmrun_game *g, int side)
@@ -249,6 +250,7 @@ void realmrun_game_refresh_side_fog(realmrun_game *g, int side)
             vis_side[i] |= leg[i];
         }
     }
+    f->gen++;
 }
 
 static int fog_box_clamped(unsigned cx, unsigned cy, unsigned r, unsigned width, unsigned height,
@@ -346,6 +348,7 @@ static void refresh_fog_square(realmrun_game *g, int side, unsigned cx, unsigned
     realmrun_fog *f = &g->fog;
     unsigned x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (!fog_box_clamped(cx, cy, r, f->width, f->height, &x0, &y0, &x1, &y1)) return;
+    f->gen++;
 
     size_t ns = (size_t)f->side_count, st = f->stride;
     uint8_t *vis = f->bits + ns * st;
@@ -1718,6 +1721,7 @@ static void update_elimination(realmrun_game *g)
                         was_ally[k] = 1u;
                     g->fog.ally_matrix[off] = 0u;
                 }
+                g->fog.gen++;
             }
             realmrun_fog_begin_turn(&g->fog, s);
             for (int k = 1; k < g->side_count && k < REALMRUN_GAME_MAX_SIDES; k++) {
@@ -5197,6 +5201,7 @@ static int hero_has_innate_flight(const realmrun_game_config *cfg, uint8_t kind)
 static void rebuild_v14_vis_from_planes(realmrun_game *g, int update_explored)
 {
     if (!g || !g->fog.bits || g->fog.stride == 0) return;
+    g->fog.gen++;
     size_t vis_off = (size_t)g->side_count * g->fog.stride;
     for (int s = 1; s < g->side_count; s++) {
         if (!g->sides[s].active) continue;
@@ -5736,6 +5741,7 @@ realmrun_err realmrun_game_load(realmrun_game *g, const uint8_t *buf, size_t len
     }
     if (!rneed(&r, fog_bytes)) goto fail_trunc;
     rbuf(&r, tmp.fog.bits, fog_bytes);
+    tmp.fog.gen++;
     /* Pre-v14 fog mixes own and allied exploration. */
     if (version >= 14) {
         if (!rneed(&r, fog_bytes)) goto fail_trunc;
@@ -5774,6 +5780,7 @@ realmrun_err realmrun_game_load(realmrun_game *g, const uint8_t *buf, size_t len
 		ov[i] &= oe[i] | sp[i];
 	    }
         }
+        tmp.fog.gen++;
     }
 
     uint16_t ccount = r16(&r);
@@ -6080,6 +6087,7 @@ realmrun_err realmrun_game_load(realmrun_game *g, const uint8_t *buf, size_t len
 
     uint8_t had_vis[REALMRUN_GAME_MAX_SIDES] = {0};
     if (tmp.fog.bits) {
+        tmp.fog.gen++;
         size_t vis_off = (size_t)side_count * tmp.fog.stride;
         for (int s = 0; s < tmp.side_count; s++) {
             if (s == 0 || !tmp.sides[s].active) {
@@ -6122,6 +6130,7 @@ realmrun_err realmrun_game_load(realmrun_game *g, const uint8_t *buf, size_t len
                 }
             }
             free(allowed);
+            tmp.fog.gen++;
         }
     }
 

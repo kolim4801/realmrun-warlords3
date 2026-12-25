@@ -155,6 +155,7 @@ void sdl_cursor_damage(realmrun_redraw *rd, const realmrun_hud_view_model *hud,
 
 static struct { int active, idx, turn, ox, oy; uint64_t gen; double start, duration; } march;
 static struct { int active, x, y, tx, ty; double start; } camera;
+static struct { int active, dx, dy; double ramp, fx, fy; } edge;
 static float pan_vx, pan_vy, pan_x, pan_y;
 static double pan_last;
 int g_pan_inertia_active, g_stick_mag_active, g_stick_was_active;
@@ -184,6 +185,7 @@ void sdl_smooth_reset(void)
     memset(&march, 0, sizeof march); memset(&camera, 0, sizeof camera);
     memset(&zoom, 0, sizeof zoom); memset(&flash, 0, sizeof flash);
     memset(&stick, 0, sizeof stick); sdl_pan_cancel();
+    memset(&edge, 0, sizeof edge);
     g_stick_mag_active = g_stick_was_active = 0;
     g_last_present_sec = 0.0; g_last_present_dt = 0.0; g_presented_since_wait = 0;
 }
@@ -225,9 +227,59 @@ void sdl_cam_glide_to(realmrun_frontend_session *fs, realmrun_redraw *rd, int x,
         if (x != sx || y != sy) { realmrun_frontend_session_scroll(fs, x-sx, y-sy); if (rd) realmrun_redraw_mark_all(rd); }
     } else { camera.active = 1; camera.start = sdl_smooth_now_sec(); camera.x = sx; camera.y = sy; camera.tx = x; camera.ty = y; }
 }
+int sdl_edge_scroll_active(void) { return edge.active; }
+int sdl_edge_scroll_tick(realmrun_frontend_session *fs, realmrun_redraw *rd, int gx, int gy, int active, int mdx, int mdy, int vw, int vh, double dt)
+{
+    int64_t x = (int64_t)gx - mdx, y = (int64_t)gy - mdy;
+    if (!active || !fs || !fs->opened || !fs->scene.map || vw <= 0 || vh <= 0 ||
+        x < 0 || y < 0 || x >= vw || y >= vh) {
+        memset(&edge, 0, sizeof edge); return 0;
+    }
+    int mx = SDL_min(12, (vw + 1LL) / 2), my = SDL_min(12, (vh + 1LL) / 2);
+    int dx = x < mx ? -1 : (x >= vw - mx ? 1 : 0);
+    int dy = y < my ? -1 : (y >= vh - my ? 1 : 0);
+    if (!dx && !dy) { memset(&edge, 0, sizeof edge); return 0; }
+    if (dx != edge.dx) edge.fx = 0;
+    if (dy != edge.dy) edge.fy = 0;
+    edge.active = 1; edge.dx = dx; edge.dy = dy;
+    sdl_cam_glide_cancel(); sdl_pan_cancel(); zoom.active = 0;
+    if (!isfinite(dt) || dt < 0) dt = 0;
+    dt = SDL_min(dt, 0.1);
+    double old = edge.ramp;
+    edge.ramp = SDL_min(1.0, old + dt / 0.18);
+    double ramp_time = SDL_min(dt, (1.0 - old) * 0.18);
+    double distance = ramp_time * (old + edge.ramp) * 0.5 + (dt - ramp_time);
+    double speed = SDL_clamp(14.0 * fs->view.tile_px, 240.0, 960.0);
+    edge.fx += dx * speed * distance; edge.fy += dy * speed * distance;
+    int ix = (int)edge.fx, iy = (int)edge.fy;
+    edge.fx -= ix; edge.fy -= iy;
+    if (ix || iy) {
+        long sx = fs->view.scroll_x, sy = fs->view.scroll_y;
+        realmrun_frontend_session_scroll(fs, ix, iy);
+        if ((sx != fs->view.scroll_x || sy != fs->view.scroll_y) && rd) realmrun_redraw_mark_all(rd);
+    }
+    return 1;
+}
+void sdl_arrow_glide_nudge(realmrun_frontend_session *fs, realmrun_redraw *rd, int dx_px, int dy_px)
+{
+    if (!fs || !fs->scene.map) return;
+    int64_t x = (camera.active ? camera.tx : fs->view.scroll_x) + (int64_t)dx_px;
+    int64_t y = (camera.active ? camera.ty : fs->view.scroll_y) + (int64_t)dy_px;
+    sdl_cam_glide_to(fs, rd, (int)SDL_clamp(x, 0, INT_MAX), (int)SDL_clamp(y, 0, INT_MAX));
+}
+void sdl_smooth_ai_step_pace(SDL_Window *win, int vsync_active, double step_start_sec, double target_step_sec)
+{
+    SDL_DisplayMode dm;
+    int display = win ? SDL_GetWindowDisplayIndex(win) : 0;
+    int hz = SDL_GetCurrentDisplayMode(display, &dm) == 0 ? dm.refresh_rate : 0;
+    double frame = 1.0 / SDL_clamp(hz > 0 ? hz : 60, 30, 240);
+    double rem = target_step_sec - (sdl_smooth_now_sec() - step_start_sec);
+    if (vsync_active && g_last_present_dt >= frame * 0.70 && rem <= frame * 0.5) return;
+    if (rem > 0.0015) SDL_Delay((Uint32)SDL_min(rem * 1000.0, 50.0));
+}
 int sdl_smooth_active_timeout_ms(SDL_Window *win, int vsync_active)
 {
-    if (!g_active_options.smooth_motion || !(march.active || camera.active || g_pan_inertia_active || g_stick_mag_active || zoom.active || flash.active) ||
+    if (!(edge.active || (g_active_options.smooth_motion && (march.active || camera.active || g_pan_inertia_active || g_stick_mag_active || zoom.active || flash.active))) ||
         (win && (SDL_GetWindowFlags(win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))) return -1;
     SDL_DisplayMode dm; int display = win ? SDL_GetWindowDisplayIndex(win) : 0;
     int refresh_hz = SDL_GetCurrentDisplayMode(display, &dm) == 0 ? dm.refresh_rate : 0;
@@ -290,7 +342,12 @@ void sdl_tick_smooth(realmrun_frontend_session *fs, realmrun_hud_view_model *hud
     sdl_cursor_state prev = sdl_cursor_snapshot(hud, fs);
     if (!fs || !fs->opened || !g_active_options.smooth_motion) {
         if (hud->march_interp_active || flash.active) realmrun_redraw_mark_all(rd);
-        sdl_cancel_march_interp(hud); sdl_smooth_reset(); return;
+        sdl_cancel_march_interp(hud);
+        if (fs && fs->opened) {
+            sdl_cam_glide_cancel(); sdl_pan_cancel(); zoom.active = flash.active = 0;
+            g_stick_mag_active = g_stick_was_active = 0;
+        } else sdl_smooth_reset();
+        return;
     }
     if (blocked) { sdl_cam_glide_cancel(); sdl_pan_cancel(); zoom.active = 0; g_stick_mag_active = g_stick_was_active = 0; }
     if (march.active) {

@@ -28,7 +28,7 @@
  * groups here so the full W3CP cfg round-trips.
  *
  * Pure C11, no SDL, no heap in the lookups (defaults/enabled/mapping/name are
- * all O(1) over static tables). Open question: shipped cfg vs the "min"
+ * all O(1) over static tables). Open for Ziji (?): shipped cfg vs the "min"
  * preset as our default -- see FORMATS; this module ships the cfg default. */
 
 /* The 20 reimplemented fixes, named F-01..F-20 exactly as in the spec table. */

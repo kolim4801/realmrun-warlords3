@@ -9,6 +9,14 @@ foreach(mod ${REALMRUN_TEST_MODULES})
     add_test(NAME ${mod} COMMAND test_${mod})
 endforeach()
 
+if(REALMRUN_BUILD_SDL_APPS)
+    add_executable(test_sdl_smooth test_sdl_smooth.c)
+    target_link_libraries(test_sdl_smooth PRIVATE realmrun_ui SDL2::SDL2 m)
+    target_compile_options(test_sdl_smooth PRIVATE -Wall -Wextra)
+    realmrun_apply_tune(test_sdl_smooth)
+    add_test(NAME sdl_smooth COMMAND test_sdl_smooth)
+endif()
+
 # These presentation helpers also build without SDL.
 foreach(mod xbr_cpu sidepanel)
     add_executable(test_${mod} test_${mod}.c ../src/platform/${mod}.c)

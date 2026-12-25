@@ -2369,6 +2369,87 @@ static void test_sage_inspect_help_and_spell_target(const char *dir)
     realmrun_frontend_session_close(&fs);
 }
 
+static void test_framed_cache_and_map_only(const realmrun_frontend_opts *opts)
+{
+    realmrun_frontend_session fs = {0};
+    realmrun_err err = realmrun_frontend_session_open(&fs, opts);
+    CHECK(err == REALMRUN_OK);
+    if (err != REALMRUN_OK) return;
+    realmrun_bmp saved_strat = fs.strat;
+    int saved_have_strat = fs.have_strat;
+    realmrun_terrcol orig_terrcol = fs.terrcol;
+    int orig_have_terrcol = fs.have_terrcol;
+    const realmrun_map *orig_scene_map = fs.scene.map;
+    realmrun_map_sprites *saved_sprites = fs.sprites;
+    int saved_city_count = fs.session.game.cities.count;
+    realmrun_hud_view_model hud;
+    realmrun_pcx mainscr = {0};
+    static uint8_t a[640 * 480], b[640 * 480], strat[16];
+    realmrun_hud_init(&hud, NULL);
+    hud.mainscr_art = &mainscr;
+    hud.map_dst_x = 36; hud.map_dst_y = 84;
+    fs.view.view_w = 456; fs.view.view_h = 356;
+    fs.hidden_map = 1;
+    fs.have_strat = 1; fs.strat.width = 4; fs.strat.height = 4;
+    fs.strat.pixels = strat;
+    memset(strat, 1, sizeof(strat));
+    for (int step = 0; step < 4; step++) {
+        if (step == 1) realmrun_fog_reveal(&fs.session.game.fog, 1, 7, 7, 0);
+        if (step == 2 && fs.session.game.cities.count)
+            fs.session.game.cities.cities[0].side = 2;
+        if (step == 3) fs.palette[3] ^= 255;
+        memset(a, 77, sizeof(a)); memset(b, 77, sizeof(b));
+        realmrun_hud_render(&hud, &fs, a, 640, 480, 640);
+        realmrun_hud_render(&hud, &fs, b, 640, 480, 640);
+        CHECK(memcmp(a, b, sizeof(a)) == 0);
+        /* Force a cache miss, then check that rebuilding yields the same image. */
+        hud.dark_idx ^= 1;
+        realmrun_hud_render(&hud, &fs, b, 640, 480, 640);
+        hud.dark_idx ^= 1;
+        memset(b, 77, sizeof(b));
+        realmrun_hud_render(&hud, &fs, b, 640, 480, 640);
+        CHECK(memcmp(a, b, sizeof(a)) == 0);
+    }
+    hud.render_map_only = 1;
+    memset(b, 77, sizeof(b));
+    realmrun_hud_render(&hud, &fs, b, 640, 480, 640);
+    for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++)
+        CHECK(b[y * 640 + x] == ((x >= 36 && x < 492 && y >= 84 && y < 440)
+                                  ? a[y * 640 + x] : 77));
+
+    /* A terrain edit must invalidate the non-strategic minimap cache. */
+    {
+        uint8_t cells[8 * 8 * REALMRUN_MAP_CELL] = {0};
+        uint8_t terrcol[REALMRUN_TERRCOL_SIZE] = {0};
+        realmrun_map map = { .width = 8, .height = 8, .row_stride = 8,
+                             .cells = cells, .cell_bytes = sizeof(cells) };
+        terrcol[REALMRUN_TERRCOL_HEADER + 3 * 2] = 11;
+        terrcol[REALMRUN_TERRCOL_HEADER + REALMRUN_TERRCOL_STRIDE + 3 * 2] = 22;
+        fs.scene.map = &map;
+        fs.scene.use_slot0 = 0;
+        fs.sprites = NULL;
+        fs.have_strat = 0;
+        fs.hidden_map = 0;
+        fs.have_terrcol = 1;
+        fs.terrcol.data = terrcol;
+        fs.session.game.cities.count = 0;
+        hud.render_map_only = 0;
+        realmrun_hud_render(&hud, &fs, a, 640, 480, 640);
+        cells[(4 * 8 + 4) * REALMRUN_MAP_CELL + 1] = 1;
+        realmrun_hud_render(&hud, &fs, b, 640, 480, 640);
+        CHECK(a[74 * 640 + 590] == 11);
+        CHECK(b[74 * 640 + 590] == 22);
+    }
+    fs.strat = saved_strat;
+    fs.have_strat = saved_have_strat;
+    fs.sprites = saved_sprites;
+    fs.session.game.cities.count = saved_city_count;
+    fs.terrcol = orig_terrcol;
+    fs.have_terrcol = orig_have_terrcol;
+    fs.scene.map = orig_scene_map;
+    realmrun_frontend_session_close(&fs);
+}
+
 int main(void)
 {
     test_config_defaults_and_collision();
@@ -2391,6 +2472,7 @@ int main(void)
 
     realmrun_frontend_session fs = {0};
     CHECK(realmrun_frontend_session_open(&fs, &opts) == REALMRUN_OK);
+    test_framed_cache_and_map_only(&opts);
 
     test_strip_and_idle_sync(&fs);
     test_stacks_fog_and_selection(&fs);

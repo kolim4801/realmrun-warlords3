@@ -32,6 +32,21 @@ static void test_initial_all_unexplored(void)
     realmrun_fog_free(&f); /* safe on a zeroed handle */
 }
 
+static void test_generation(void)
+{
+    realmrun_fog f;
+    const uint8_t allies[4] = {0, 1, 1, 0};
+    uint64_t gen;
+    CHECK(realmrun_fog_init(&f, 2, 8, 8) == REALMRUN_OK);
+    CHECK(f.gen == 1u);
+    gen = f.gen; realmrun_fog_reveal(&f, 0, 1, 1, 0); CHECK(f.gen > gen);
+    gen = f.gen; realmrun_fog_reveal_own(&f, 1, 2, 2, 0); CHECK(f.gen > gen);
+    gen = f.gen; realmrun_fog_begin_turn(&f, 0); CHECK(f.gen > gen);
+    gen = f.gen; realmrun_fog_share(&f, 0, 1); CHECK(f.gen > gen);
+    gen = f.gen; realmrun_fog_sync_allies(&f, allies, 2); CHECK(f.gen > gen);
+    realmrun_fog_free(&f);
+}
+
 static void test_reveal_radius(void)
 {
     realmrun_fog f;
@@ -322,6 +337,7 @@ static void test_high_side_alliance(void)
 int main(void)
 {
     test_initial_all_unexplored();
+    test_generation();
     test_reveal_radius();
     test_reveal_unsigned_boundaries();
     test_turn_and_move();

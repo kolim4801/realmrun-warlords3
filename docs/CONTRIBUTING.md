@@ -1,17 +1,24 @@
-# Contributing to realmrun
+# Contributing
 
-Bug reports, fixes and ports are welcome. Please keep the project **clean-room**:
+## Licence headers (SPDX)
+- C, shell and CMake files start with:
+  ```
+  SPDX-License-Identifier: GPL-3.0-or-later
+  ```
+  as the first line of the file's existing top comment (e.g. after `#!/bin/sh`, or as the first line of
+  a `/* ... */` or `#` comment block).
+- Docs (`.md` and anything under `docs/`) are licensed CC BY 4.0 as a whole (see `LICENSE-docs`, README
+  "Licence" section) and do not need a per-file SPDX line.
 
-- Never add original game data, executables, art, music, video, text, branding or decompiler/disassembly output.
-  `sh tools/check-clean.sh` must pass (it runs in CI).
-- Describe file formats and rules as facts in `docs/FORMATS.md`; implement from those notes and from black-box
-  observation of a lawfully owned copy.
-- Code is C11, SDL2-based, `-Wall -Wextra -Werror` clean. Run the test suite before sending a pull request:
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build && ctest --test-dir build --output-on-failure
+## Before every commit
+Run, in order, from the repo root:
 ```
+sh tools/check-clean.sh
+sh tools/ci-local.sh
+```
+Both must pass. `check-clean.sh` guards the legal/clean-room rules (LEGAL.md §5); `ci-local.sh` mirrors
+`.github/workflows/ci.yml` while GitHub Actions is billing-blocked (see docs/HANDOVER.md).
 
-- Sanitizer runs (`-fsanitize=address,undefined`) are expected to stay green.
-- By contributing you agree your contribution is licensed under GPL-3.0-or-later (code) / CC BY 4.0 (docs).
+## Clean-room rules
+See `LEGAL.md` §3–§5 and `docs/MASTER-PLAN.md` §5: never paste or transliterate original/decompiled code;
+research facts only in `docs/FORMATS.md` and `docs/research/`; implementation never opens `gamedata/`.

@@ -84,7 +84,7 @@ grep -q 'BSD-3-Clause' "$top/THIRD-PARTY-NOTICES.txt" || fail "THIRD-PARTY-NOTIC
 grep -q 'Install on device' "$top/README.md" || fail "README.md missing Install on device section"
 grep -q 'sha256sum -c' "$top/README.md" || fail "README.md missing sha256sum -c instruction"
 grep -q 'realmrun-probe' "$top/README.md" || fail "README.md missing realmrun-probe instruction"
-grep -q 'GPG' "$top/README.md" || fail "README.md missing GPG note"
+grep -q 'Ziji' "$top/README.md" || fail "README.md missing Ziji GPG key note"
 
 for c in realmrun-manifest-check realmrun-records realmrun-rules realmrun-combat \
          realmrun-res realmrun-ui realmrun-scn realmrun-campaign realmrun-probe \

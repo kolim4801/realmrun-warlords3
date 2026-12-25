@@ -4,25 +4,35 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+concurrency:
+  # push and pull_request for the same branch share a group (head_ref == ref_name).
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   build:
-    name: build + test (Ubuntu, x86_64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: build (x86_64)
+    # Never execute fork PR code on the persistent host (matters if this repo
+    # is ever made public at release time).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, netcup]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: legal clean check
-        run: |
-          git init -q . 2>/dev/null || true
-          git add -A >/dev/null 2>&1 || true
-          sh tools/check-clean.sh
-      - name: dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libsdl2-dev libvorbis-dev libogg-dev
+        run: sh tools/check-clean.sh
+      - name: deps (hosted only; the self-hosted runner has them preinstalled)
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build clang libsdl2-dev
       - name: configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - name: build
         run: cmake --build build
       - name: test
-        run: ctest --test-dir build --output-on-failure -j2
+        run: ctest --test-dir build --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: realmrun-linux-x86_64
+          path: build/realmrun
+          retention-days: 3

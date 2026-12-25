@@ -1,99 +1,207 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "sdl_audio.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+#define RING_MASK (REALMRUN_SDL_AUDIO_RING_FRAMES - 1u)
+#define MUSIC_PREFILL_FRAMES 8192u
+
+static void mix_pcm(int16_t *dst, size_t frames, const int16_t *src, size_t src_frames)
+{
+    for (size_t i = 0; i < src_frames * 2; ++i) {
+        int32_t s = src[i] + (i < frames * 2 ? dst[i] : 0);
+        dst[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+    }
+}
+
+static size_t fill_music_ring(realmrun_sdl_audio *a, realmrun_music *music,
+                              realmrun_music *fadeout, size_t limit)
+{
+    if (SDL_AtomicGet(&a->ring_paused) || SDL_AtomicGet(&a->ring_reset_req))
+        return 0;
+
+    unsigned write = (unsigned)SDL_AtomicGet(&a->ring_write);
+    unsigned read = (unsigned)SDL_AtomicGet(&a->ring_read);
+    SDL_MemoryBarrierAcquire();
+    size_t chunk = (read - write - 1u) & RING_MASK;
+    if (chunk > REALMRUN_SDL_AUDIO_RING_FRAMES - write)
+        chunk = REALMRUN_SDL_AUDIO_RING_FRAMES - write;
+    if (chunk > limit) chunk = limit;
+    if (!chunk) return 0;
+
+    int16_t *dst = a->ring_buf + write * 2u;
+    int16_t fade_pcm[REALMRUN_SDL_AUDIO_CHUNK * 2];
+    size_t frames, fade_frames;
+    realmrun_music_read(music, dst, chunk, &frames);
+    realmrun_music_read(fadeout, fade_pcm, chunk, &fade_frames);
+    mix_pcm(dst, frames, fade_pcm, fade_frames);
+    if (fade_frames > frames) frames = fade_frames;
+
+    SDL_MemoryBarrierRelease();
+    SDL_AtomicSet(&a->ring_write, (int)((write + frames) & RING_MASK));
+    if (!music->playing && music->decoder) realmrun_music_stop(music);
+    if (!fadeout->playing && fadeout->decoder) realmrun_music_stop(fadeout);
+    return frames;
+}
 
 static int music_load_worker(void *arg)
 {
     realmrun_sdl_audio *a = arg;
-    for (;;) {
-        uint64_t gen;
-        int track, loop, accepted = 0;
-        uint32_t rate;
-        char path[1024];
-        Uint32 wake = 0;
-        realmrun_music staged, discard;
-        SDL_LockMutex(a->load_mu);
-        if (!a->load_queued) {
+    realmrun_music music, fadeout;
+    realmrun_music_init(&music, (uint32_t)a->spec.freq);
+    realmrun_music_init(&fadeout, (uint32_t)a->spec.freq);
+
+    SDL_LockMutex(a->load_mu);
+    while (!a->load_quit) {
+        if (a->cmd_stop) {
+            a->cmd_stop = 0;
+            a->load_running = 1;
+            SDL_UnlockMutex(a->load_mu);
+            realmrun_music_stop(&music);
+            realmrun_music_stop(&fadeout);
+            /* The producer is between writes. Exclude the consumer for reset. */
+            SDL_LockAudioDevice(a->dev);
+            SDL_AtomicSet(&a->ring_read, 0);
+            SDL_AtomicSet(&a->ring_write, 0);
+            SDL_UnlockAudioDevice(a->dev);
+            SDL_LockMutex(a->load_mu);
+            if (!a->cmd_stop) SDL_AtomicSet(&a->ring_reset_req, 0);
             a->load_running = 0;
             SDL_CondBroadcast(a->load_cv);
+            continue;
+        }
+
+        if (a->load_queued) {
+            uint64_t gen = a->load_gen;
+            int track = a->load_queued_track;
+            int loop = a->load_queued_loop;
+            int sync = a->load_queued_sync;
+            char path[sizeof(a->load_queued_path)];
+            memcpy(path, a->load_queued_path, sizeof(path));
+            a->load_queued = 0;
+            a->load_running = 1;
             SDL_UnlockMutex(a->load_mu);
-            return 0;
-        }
-        gen = a->load_queued_gen;
-        track = a->load_queued_track;
-        loop = a->load_queued_loop;
-        rate = a->load_queued_rate;
-        memcpy(path, a->load_queued_path, sizeof(path));
-        a->load_queued = 0;
-        SDL_UnlockMutex(a->load_mu);
 
-        realmrun_music_init(&staged, rate);
-        realmrun_err e = realmrun_music_play_path(&staged, path, track, loop);
-        SDL_LockMutex(a->load_mu);
-        if (gen == a->load_gen && a->dev != 0) {
-            discard = a->load_staged;
-            a->load_staged = staged;
-            a->load_ready = 1;
-            a->load_done_gen = gen;
-            a->load_err = (int)e;
-            a->load_track = track;
-            wake = a->wake_event_type;
-            accepted = 1;
+            realmrun_music next;
+            realmrun_music_init(&next, (uint32_t)a->spec.freq);
+            realmrun_err err = realmrun_music_play_path(&next, path, track, loop);
+
+            SDL_LockMutex(a->load_mu);
+            if (gen == a->load_gen && !a->load_quit && err == REALMRUN_OK) {
+                SDL_AtomicSet(&a->ring_reset_req, 1);
+                SDL_UnlockMutex(a->load_mu);
+                /* The producer is idle; exclude the callback while resetting. */
+                SDL_LockAudioDevice(a->dev);
+                SDL_AtomicSet(&a->ring_read, 0);
+                SDL_AtomicSet(&a->ring_write, 0);
+                SDL_UnlockAudioDevice(a->dev);
+                SDL_LockMutex(a->load_mu);
+                if (!a->cmd_stop) SDL_AtomicSet(&a->ring_reset_req, 0);
+            }
+            if (gen == a->load_gen && !a->load_quit && err == REALMRUN_OK) {
+                a->music_status_track = track;
+                a->music_status_loop = loop;
+                a->music_status_playing = 1;
+                a->music_status_changed = 1;
+                a->music_status_eof = 0;
+                SDL_UnlockMutex(a->load_mu);
+
+                if (music.playing) {
+                    realmrun_music_stop(&fadeout);
+                    fadeout = music;
+                    realmrun_music_fade_out(&fadeout, 250u);
+                }
+                music = next;
+
+                size_t prefetched = 0;
+                SDL_LockMutex(a->load_mu);
+                while (gen == a->load_gen && !a->load_quit &&
+                       prefetched < MUSIC_PREFILL_FRAMES && (music.playing || fadeout.playing)) {
+                    SDL_UnlockMutex(a->load_mu);
+                    size_t frames = fill_music_ring(a, &music, &fadeout, REALMRUN_SDL_AUDIO_CHUNK);
+                    SDL_LockMutex(a->load_mu);
+                    if (!frames) break;
+                    prefetched += frames;
+                }
+            } else {
+                SDL_UnlockMutex(a->load_mu);
+                realmrun_music_stop(&next);
+                SDL_LockMutex(a->load_mu);
+            }
+
+            if (gen == a->load_gen && !a->load_quit) {
+                a->load_done_gen = gen;
+                a->load_err = err;
+                a->load_track = track;
+                a->load_ready = !sync;
+                Uint32 wake = sync ? 0 : a->wake_event_type;
+                if (wake) {
+                    SDL_Event event;
+                    SDL_zero(event);
+                    event.type = wake;
+                    SDL_UnlockMutex(a->load_mu);
+                    (void)SDL_PushEvent(&event);
+                    SDL_LockMutex(a->load_mu);
+                }
+            }
+            a->load_running = 0;
+            SDL_CondBroadcast(a->load_cv);
+            continue;
+        }
+
+        if (!music.playing && !fadeout.playing) {
+            if (a->music_status_playing) {
+                if (SDL_AtomicGet(&a->ring_read) != SDL_AtomicGet(&a->ring_write)) {
+                    SDL_CondWaitTimeout(a->load_cv, a->load_mu, 10);
+                    continue;
+                }
+                a->music_status_playing = 0;
+                a->music_status_eof = !a->music_status_loop;
+                SDL_CondBroadcast(a->load_cv);
+            }
+            SDL_CondWait(a->load_cv, a->load_mu);
+        } else if (SDL_AtomicGet(&a->ring_paused)) {
+            SDL_CondWait(a->load_cv, a->load_mu);
         } else {
-            discard = staged;
-        }
-        SDL_UnlockMutex(a->load_mu);
-        realmrun_music_stop(&discard);
-        if (accepted && wake) {
-            SDL_Event event;
-            SDL_zero(event);
-            event.type = wake;
-            (void)SDL_PushEvent(&event);
+            SDL_UnlockMutex(a->load_mu);
+            size_t frames = fill_music_ring(a, &music, &fadeout, REALMRUN_SDL_AUDIO_CHUNK);
+            SDL_LockMutex(a->load_mu);
+            if (!frames && (music.playing || fadeout.playing) && !a->load_queued &&
+                !a->cmd_stop && !a->load_quit && !SDL_AtomicGet(&a->ring_paused))
+                SDL_CondWaitTimeout(a->load_cv, a->load_mu, 10);
         }
     }
-}
-
-static void invalidate_music_load_nonblock(realmrun_sdl_audio *a)
-{
-    if (!a->load_mu || !a->load_cv) return;
-    SDL_LockMutex(a->load_mu);
-    ++a->load_gen;
-    a->load_queued = 0;
-    realmrun_music staged = a->load_staged;
-    realmrun_music_init(&a->load_staged, (uint32_t)a->spec.freq);
-    a->load_ready = 0;
     SDL_UnlockMutex(a->load_mu);
-    realmrun_music_stop(&staged);
+    realmrun_music_stop(&music);
+    realmrun_music_stop(&fadeout);
+    return 0;
 }
 
-static void swap_music_with_crossfade(realmrun_sdl_audio *a, realmrun_music *next)
+static size_t read_music_ring(realmrun_sdl_audio *a, size_t chunk)
 {
-    realmrun_music old_fade, old_cur;
-    int fade_valid = 0, cur_valid = 0;
-    SDL_LockAudioDevice(a->dev);
-    realmrun_music_set_paused(next, a->hidden || a->unfocused);
-    if (a->fadeout_active) {
-        old_fade = a->fadeout_music;
-        fade_valid = 1;
-    }
-    if (a->music.playing) {
-        a->fadeout_music = a->music;
-        realmrun_music_fade_out(&a->fadeout_music, 250u);
-        a->fadeout_active = 1;
-    } else {
-        old_cur = a->music;
-        cur_valid = 1;
-        a->fadeout_active = 0;
-        realmrun_music_init(&a->fadeout_music, (uint32_t)a->spec.freq);
-    }
-    a->music = *next;
-    SDL_UnlockAudioDevice(a->dev);
-    if (fade_valid) realmrun_music_stop(&old_fade);
-    if (cur_valid) realmrun_music_stop(&old_cur);
+    if (SDL_AtomicGet(&a->ring_reset_req)) return 0;
+
+    unsigned read = (unsigned)SDL_AtomicGet(&a->ring_read);
+    unsigned write = (unsigned)SDL_AtomicGet(&a->ring_write);
+    SDL_MemoryBarrierAcquire();
+    size_t frames = (write - read) & RING_MASK;
+    if (frames > chunk) frames = chunk;
+    if (!frames) return 0;
+
+    size_t first = REALMRUN_SDL_AUDIO_RING_FRAMES - read;
+    if (first > frames) first = frames;
+    memcpy(a->music_scratch, a->ring_buf + read * 2u, first * 2u * sizeof(int16_t));
+    if (first < frames)
+        memcpy(a->music_scratch + first * 2u, a->ring_buf,
+               (frames - first) * 2u * sizeof(int16_t));
+
+    SDL_MemoryBarrierRelease();
+    SDL_AtomicSet(&a->ring_read, (int)((read + frames) & RING_MASK));
+    return frames;
 }
 
-/* Audio-thread callback: fill `len` bytes of interleaved-stereo s16 with the
+/* Audio-thread callback: fill `len` bytes of interleaved stereo s16 with
  * streamed music mixed under the sfx voices, in bounded chunks so we never
  * need a buffer larger than REALMRUN_SDL_AUDIO_CHUNK. No allocation here. */
 static void audio_callback(void *userdata, Uint8 *stream, int len)
@@ -107,35 +215,15 @@ static void audio_callback(void *userdata, Uint8 *stream, int len)
         size_t chunk = total - done;
         if (chunk > REALMRUN_SDL_AUDIO_CHUNK) chunk = REALMRUN_SDL_AUDIO_CHUNK;
 
-        size_t music_frames = 0;
-        realmrun_music_read(&a->music, a->music_scratch, chunk, &music_frames);
-
-        if (a->fadeout_active && a->fadeout_music.playing) {
-            size_t fade_frames = 0;
-            realmrun_music_read(&a->fadeout_music, a->fadeout_scratch, chunk, &fade_frames);
-            for (size_t i = 0; i < fade_frames * 2; ++i) {
-                int32_t s = a->fadeout_scratch[i] +
-                            (i < music_frames * 2 ? a->music_scratch[i] : 0);
-                a->music_scratch[i] =
-                    (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
-            }
-            if (fade_frames > music_frames) music_frames = fade_frames;
-        }
+        size_t music_frames = read_music_ring(a, chunk);
 
         /* Movie audio rides the music slot: summed over the streamed music
-         * with saturating int add (?) so a --music track and the clip can
+         * with saturating integer addition so a --music track and the clip can
          * coexist; frames only one source fills pass through unchanged. */
         size_t movie_frames = 0;
         realmrun_movie_audio_read(&a->movie, a->movie_scratch, chunk, &movie_frames);
-        if (movie_frames > 0) {
-            for (size_t i = 0; i < movie_frames * 2; ++i) {
-                int32_t s = a->movie_scratch[i] +
-                            (i < music_frames * 2 ? a->music_scratch[i] : 0);
-                a->music_scratch[i] =
-                    (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
-            }
-            if (movie_frames > music_frames) music_frames = movie_frames;
-        }
+        mix_pcm(a->music_scratch, music_frames, a->movie_scratch, movie_frames);
+        if (movie_frames > music_frames) music_frames = movie_frames;
 
         realmrun_mixer_render(&a->mixer, a->music_scratch, music_frames,
                               out + done * 2, chunk);
@@ -172,30 +260,23 @@ realmrun_err realmrun_sdl_audio_open(realmrun_sdl_audio *a, const realmrun_vfs *
         return REALMRUN_E_IO;
     }
 
+    a->ring_buf = calloc(REALMRUN_SDL_AUDIO_RING_FRAMES * 2u, sizeof(int16_t));
     a->load_mu = SDL_CreateMutex();
-    if (!a->load_mu) {
-        SDL_CloseAudioDevice(a->dev);
-        a->dev = 0;
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
-        return REALMRUN_E_NOMEM;
-    }
     a->load_cv = SDL_CreateCond();
-    if (!a->load_cv) {
-        SDL_DestroyMutex(a->load_mu);
-        a->load_mu = NULL;
-        SDL_CloseAudioDevice(a->dev);
-        a->dev = 0;
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (!a->ring_buf || !a->load_mu || !a->load_cv) {
+        realmrun_sdl_audio_close(a);
         return REALMRUN_E_NOMEM;
     }
 
     realmrun_mixer_init(&a->mixer, (uint32_t)a->spec.freq, voices);
-    realmrun_music_init(&a->music, (uint32_t)a->spec.freq);
-    realmrun_music_init(&a->fadeout_music, (uint32_t)a->spec.freq);
-    realmrun_music_init(&a->load_staged, (uint32_t)a->spec.freq);
     realmrun_movie_audio_init(&a->movie, (uint32_t)a->spec.freq);
+    a->load_thread = SDL_CreateThread(music_load_worker, "rr_music_load", a);
+    if (!a->load_thread) {
+        realmrun_sdl_audio_close(a);
+        return REALMRUN_E_NOMEM;
+    }
 
-    SDL_PauseAudioDevice(a->dev, 0); /* start playing */
+    SDL_PauseAudioDevice(a->dev, 0);
     return REALMRUN_OK;
 }
 
@@ -203,68 +284,51 @@ void realmrun_sdl_audio_close(realmrun_sdl_audio *a)
 {
     if (!a) return;
     realmrun_sdl_audio_cancel_pending(a);
-    if (a->load_mu) {
-        SDL_DestroyMutex(a->load_mu);
-        a->load_mu = NULL;
-    }
-    if (a->load_cv) {
-        SDL_DestroyCond(a->load_cv);
-        a->load_cv = NULL;
-    }
-    if (a->dev) {
+    if (a->dev && SDL_WasInit(SDL_INIT_AUDIO)) {
         SDL_CloseAudioDevice(a->dev);
-        a->dev = 0;
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
-    realmrun_music_stop(&a->music);
-    realmrun_music_stop(&a->fadeout_music);
-    a->fadeout_active = 0;
+    a->dev = 0;
+    if (a->load_cv) SDL_DestroyCond(a->load_cv);
+    if (a->load_mu) SDL_DestroyMutex(a->load_mu);
+    a->load_cv = NULL;
+    a->load_mu = NULL;
+    free(a->ring_buf);
+    a->ring_buf = NULL;
     a->last_async_failed_track = 0;
     a->rotation_remaining = 0;
 }
 
 void realmrun_sdl_audio_pump(realmrun_sdl_audio *a)
 {
-    if (!a || !a->dev || !a->load_mu || !a->load_cv) return;
-    SDL_Thread *thread = NULL;
-    realmrun_music staged;
-    int ready = 0, err = 0, track = 0;
+    if (!a || !a->dev) return;
     SDL_LockMutex(a->load_mu);
-    if (!a->load_running && a->load_thread) {
-        thread = a->load_thread;
-        a->load_thread = NULL;
-    }
     if (a->load_ready) {
-        staged = a->load_staged;
-        err = a->load_err;
-        track = a->load_track;
-        ready = 1;
-        a->load_ready = 0;
-        realmrun_music_init(&a->load_staged, (uint32_t)a->spec.freq);
-    }
-    SDL_UnlockMutex(a->load_mu);
-    if (thread) SDL_WaitThread(thread, NULL);
-    if (ready) {
-        if (err == REALMRUN_OK && staged.playing) {
+        if (a->load_err == REALMRUN_OK) {
             a->last_async_failed_track = 0;
             a->rotation_remaining = 0;
-            swap_music_with_crossfade(a, &staged);
         } else {
-            a->last_async_failed_track = track;
-            realmrun_music_stop(&staged);
+            a->last_async_failed_track = a->load_track;
         }
+        a->load_ready = 0;
     }
-    realmrun_music old;
-    int old_valid = 0;
+    int changed = a->music_status_changed;
+    int track = a->music_status_track;
+    int loop = a->music_status_loop;
+    int playing = a->music_status_playing;
+    int eof = a->music_status_eof && !a->load_queued && !a->load_running &&
+              SDL_AtomicGet(&a->ring_read) == SDL_AtomicGet(&a->ring_write);
+    a->music_status_changed = 0;
+    if (eof) a->music_status_eof = 0;
+    SDL_UnlockMutex(a->load_mu);
+
     SDL_LockAudioDevice(a->dev);
-    if (a->fadeout_active && !a->fadeout_music.playing) {
-        old = a->fadeout_music;
-        realmrun_music_init(&a->fadeout_music, (uint32_t)a->spec.freq);
-        a->fadeout_active = 0;
-        old_valid = 1;
-    }
+    a->music.track = track;
+    a->music.loop = loop;
+    a->music.playing = playing;
+    if (changed) a->music.eof = 0;
+    if (eof) a->music.eof = 1;
     SDL_UnlockAudioDevice(a->dev);
-    if (old_valid) realmrun_music_stop(&old);
 }
 
 int realmrun_sdl_audio_take_async_failure(realmrun_sdl_audio *a, int *out_track)
@@ -283,19 +347,65 @@ int realmrun_sdl_audio_play_sfx(realmrun_sdl_audio *a, const realmrun_sound *snd
     return v;
 }
 
+/* Called with load_mu held. An open already in flight is discarded by gen. */
+static void invalidate_music_load(realmrun_sdl_audio *a)
+{
+    ++a->load_gen;
+    a->load_queued = 0;
+    a->load_ready = 0;
+}
+
+static realmrun_err queue_music(realmrun_sdl_audio *a, int track, int loop, int sync)
+{
+    if (!a || !a->dev || !a->load_mu || !a->load_cv) return REALMRUN_E_INVALID;
+    if (sync) {
+        SDL_LockMutex(a->load_mu);
+        invalidate_music_load(a);
+        SDL_UnlockMutex(a->load_mu);
+    }
+    if (!a->vfs) return REALMRUN_E_NOT_FOUND;
+    char name[64], path[sizeof(a->load_queued_path)];
+    realmrun_err err = realmrun_music_track_path(track, name, sizeof(name));
+    if (err != REALMRUN_OK) return err;
+    err = realmrun_vfs_resolve(a->vfs, name, path, sizeof(path));
+    if (err != REALMRUN_OK) return err;
+
+    SDL_LockMutex(a->load_mu);
+    if (!a->load_thread) {
+        a->load_quit = 0;
+        a->load_thread = SDL_CreateThread(music_load_worker, "rr_music_load", a);
+        if (!a->load_thread) {
+            SDL_UnlockMutex(a->load_mu);
+            return REALMRUN_E_NOMEM;
+        }
+    }
+    invalidate_music_load(a);
+    uint64_t gen = a->load_gen;
+    a->load_queued_track = track;
+    a->load_queued_loop = loop;
+    a->load_queued_sync = sync;
+    memcpy(a->load_queued_path, path, strlen(path) + 1);
+    a->load_queued = 1;
+    SDL_CondSignal(a->load_cv);
+    if (sync) {
+        while (a->load_done_gen != gen) SDL_CondWait(a->load_cv, a->load_mu);
+        err = a->load_err;
+    }
+    SDL_UnlockMutex(a->load_mu);
+
+    if (err == REALMRUN_OK) {
+        a->last_async_failed_track = 0;
+        if (sync) {
+            a->rotation_remaining = 0;
+            realmrun_sdl_audio_pump(a);
+        }
+    }
+    return err;
+}
+
 realmrun_err realmrun_sdl_audio_play_music(realmrun_sdl_audio *a, int track, int loop)
 {
-    if (!a || !a->dev) return REALMRUN_E_INVALID;
-    invalidate_music_load_nonblock(a);
-    if (!a->vfs) return REALMRUN_E_NOT_FOUND;
-    realmrun_music next;
-    realmrun_music_init(&next, (uint32_t)a->spec.freq);
-    realmrun_err e = realmrun_music_play(&next, a->vfs, track, loop);
-    if (e != REALMRUN_OK) return e;
-    a->last_async_failed_track = 0;
-    a->rotation_remaining = 0;
-    swap_music_with_crossfade(a, &next);
-    return REALMRUN_OK;
+    return queue_music(a, track, loop, 1);
 }
 
 void realmrun_sdl_audio_set_wake_event(realmrun_sdl_audio *a, Uint32 wake_event_type)
@@ -310,80 +420,51 @@ void realmrun_sdl_audio_cancel_pending(realmrun_sdl_audio *a)
 {
     if (!a || !a->load_mu || !a->load_cv) return;
     SDL_LockMutex(a->load_mu);
+    a->load_quit = 1;
     a->wake_event_type = 0;
-    ++a->load_gen;
-    a->load_queued = 0;
-    while (a->load_running) SDL_CondWait(a->load_cv, a->load_mu);
+    invalidate_music_load(a);
     SDL_Thread *thread = a->load_thread;
-    a->load_thread = NULL;
-    realmrun_music staged = a->load_staged;
-    realmrun_music_init(&a->load_staged, (uint32_t)a->spec.freq);
-    a->load_ready = 0;
+    SDL_CondSignal(a->load_cv);
     SDL_UnlockMutex(a->load_mu);
     if (thread) SDL_WaitThread(thread, NULL);
-    realmrun_music_stop(&staged);
+    SDL_LockMutex(a->load_mu);
+    a->load_thread = NULL;
+    a->load_running = 0;
+    a->load_quit = 0;
+    a->cmd_stop = 0;
+    SDL_UnlockMutex(a->load_mu);
+    if (a->dev && SDL_WasInit(SDL_INIT_AUDIO)) {
+        SDL_LockAudioDevice(a->dev);
+        SDL_AtomicSet(&a->ring_read, 0);
+        SDL_AtomicSet(&a->ring_write, 0);
+        SDL_AtomicSet(&a->ring_reset_req, 0);
+        SDL_UnlockAudioDevice(a->dev);
+    }
 }
 
 realmrun_err realmrun_sdl_audio_play_music_async(realmrun_sdl_audio *a, int track, int loop)
 {
-    if (!a || !a->dev || !a->load_mu || !a->load_cv) return REALMRUN_E_INVALID;
-    if (!a->vfs) return REALMRUN_E_NOT_FOUND;
-    char name[64], path[1024];
-    realmrun_err e = realmrun_music_track_path(track, name, sizeof(name));
-    if (e != REALMRUN_OK) return e;
-    e = realmrun_vfs_resolve(a->vfs, name, path, sizeof(path));
-    if (e != REALMRUN_OK) return e;
-
-    SDL_Thread *old_thread = NULL;
-    SDL_LockMutex(a->load_mu);
-    while (!a->load_running && a->load_thread) {
-        old_thread = a->load_thread;
-        a->load_thread = NULL;
-        SDL_UnlockMutex(a->load_mu);
-        SDL_WaitThread(old_thread, NULL);
-        SDL_LockMutex(a->load_mu);
-    }
-    ++a->load_gen;
-    realmrun_music staged = a->load_staged;
-    realmrun_music_init(&a->load_staged, (uint32_t)a->spec.freq);
-    a->load_ready = 0;
-    a->load_queued = 1;
-    a->load_queued_gen = a->load_gen;
-    a->load_queued_track = track;
-    a->load_queued_loop = loop;
-    a->load_queued_rate = (uint32_t)a->spec.freq;
-    memcpy(a->load_queued_path, path, strlen(path) + 1);
-    if (!a->load_running) {
-        a->load_running = 1;
-        a->load_thread = SDL_CreateThread(music_load_worker, "rr_music_load", a);
-        if (!a->load_thread) {
-            a->load_running = 0;
-            a->load_queued = 0;
-            e = REALMRUN_E_NOMEM;
-        }
-    }
-    SDL_UnlockMutex(a->load_mu);
-    realmrun_music_stop(&staged);
-    a->last_async_failed_track = 0;
-    return e;
+    return queue_music(a, track, loop, 0);
 }
 
 void realmrun_sdl_audio_stop_music(realmrun_sdl_audio *a)
 {
     if (!a || !a->dev) return;
-    invalidate_music_load_nonblock(a);
+    SDL_LockMutex(a->load_mu);
+    invalidate_music_load(a);
+    SDL_AtomicSet(&a->ring_reset_req, 1);
+    a->cmd_stop = 1;
+    a->music_status_track = 0;
+    a->music_status_loop = 0;
+    a->music_status_playing = 0;
+    a->music_status_changed = 1;
+    a->music_status_eof = 0;
+    SDL_CondSignal(a->load_cv);
+    SDL_UnlockMutex(a->load_mu);
+
     a->last_async_failed_track = 0;
     a->rotation_remaining = 0;
-    realmrun_music old_cur, old_fade;
-    SDL_LockAudioDevice(a->dev);
-    old_cur = a->music;
-    old_fade = a->fadeout_music;
-    realmrun_music_init(&a->music, (uint32_t)a->spec.freq);
-    realmrun_music_init(&a->fadeout_music, (uint32_t)a->spec.freq);
-    a->fadeout_active = 0;
-    SDL_UnlockAudioDevice(a->dev);
-    realmrun_music_stop(&old_cur);
-    realmrun_music_stop(&old_fade);
+    realmrun_sdl_audio_pump(a);
 }
 
 void realmrun_sdl_audio_set_volumes(realmrun_sdl_audio *a, int master, int sfx, int music)
@@ -403,10 +484,12 @@ static void update_pause(realmrun_sdl_audio *a, int was_paused)
     /* Pausing the device stops callback work (D-010/D-016). */
     SDL_LockAudioDevice(a->dev);
     realmrun_mixer_set_paused(&a->mixer, paused);
-    realmrun_music_set_paused(&a->music, paused);
-    realmrun_music_set_paused(&a->fadeout_music, paused);
     SDL_UnlockAudioDevice(a->dev);
     SDL_PauseAudioDevice(a->dev, paused);
+    SDL_LockMutex(a->load_mu);
+    SDL_AtomicSet(&a->ring_paused, paused);
+    SDL_CondSignal(a->load_cv);
+    SDL_UnlockMutex(a->load_mu);
 }
 
 void realmrun_sdl_audio_set_hidden(realmrun_sdl_audio *a, int hidden)

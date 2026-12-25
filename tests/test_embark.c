@@ -91,7 +91,7 @@ static realmrun_scenario *open_fixture(char *dir_out)
 {
     const char *tbase = getenv("TMPDIR");
     char tmpl[1024];
-    if (!tbase || !*tbase) tbase = "/tmp";
+    if (!tbase || !*tbase) tbase = "/srv/storage/tmp";
     snprintf(tmpl, sizeof(tmpl), "%s/realmrun-embark-XXXXXX", tbase);
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);

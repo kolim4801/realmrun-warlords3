@@ -38,7 +38,7 @@ static void cleanup_dir(const char *dir)
 
 int main(void)
 {
-    const char *base_dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *base_dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/srv/storage/tmp";
     char tmpl[512];
     snprintf(tmpl, sizeof(tmpl), "%s/realmrun-ed-XXXXXX", base_dir);
     char *dir = mkdtemp(tmpl);

@@ -673,6 +673,45 @@ realmrun_err realmrun_path_flood_scratch_slot0(const realmrun_map *m,
     return path_flood_scratch_mode(m, t, mt, sx, sy, max_cost, scratch, out, 1);
 }
 
+realmrun_err realmrun_path_flood_fog_blocked_turn_scratch(
+    const realmrun_map *m, const realmrun_move_cost_table *t,
+    realmrun_move_type mt, int slot0_mode,
+    realmrun_tile_explored_fn is_explored, const void *explored_ctx,
+    uint16_t unk_cost, realmrun_tile_explored_fn is_blocked,
+    const void *blocked_ctx, realmrun_tile_blocked_fn is_turn_blocked,
+    const void *turn_blocked_ctx, uint32_t turn_budget, uint32_t turn_max_mp,
+    unsigned sx, unsigned sy, uint32_t max_cost,
+    realmrun_path_scratch *scratch, realmrun_path_flood *out)
+{
+    if (!m || !t || !scratch || !out ||
+        (unsigned)mt >= (unsigned)REALMRUN_MOVE_TYPE_COUNT ||
+        !realmrun_map_in_map(m, sx, sy) || (is_explored && unk_cost == 0u))
+        return REALMRUN_E_INVALID;
+    unsigned W = m->width, H = m->height;
+    size_t cells = (size_t)W * H;
+    if (cells == 0) return REALMRUN_E_INVALID;
+
+    uint32_t max_step = realmrun_move_cost_table_max_step(t, mt);
+    if (is_explored && unk_cost != REALMRUN_COST_IMPASSABLE && unk_cost > max_step)
+        max_step = unk_cost;
+    if (is_turn_blocked || turn_budget > 0u || turn_max_mp > 0u) {
+        max_step = max_step < 1u ? 1u : max_step;
+        uint32_t max_wait = (turn_max_mp > turn_budget) ? turn_max_mp : turn_budget;
+        if (max_wait >= UINT32_MAX - max_step) return REALMRUN_E_INVALID;
+        max_step += max_wait;
+    }
+    dijkstra d;
+    if (!dj_place(&d, scratch->buf, scratch->size, cells, max_step))
+        return REALMRUN_E_NOMEM;
+    dj_run_mode_fog(&d, m, t, mt, sx, sy, max_cost ? max_cost : UINT32_MAX,
+                    slot0_mode ? 1 : 0, is_explored, explored_ctx, unk_cost,
+                    is_blocked, blocked_ctx, is_turn_blocked, turn_blocked_ctx,
+                    turn_budget, turn_max_mp, -1);
+    out->dist = d.dist; out->prev = d.prev; out->settled = d.settled;
+    out->width = W; out->height = H; out->sx = sx; out->sy = sy;
+    return REALMRUN_OK;
+}
+
 realmrun_err realmrun_path_flood_route(const realmrun_path_flood *fl,
                                        unsigned dx, unsigned dy,
                                        realmrun_point *out, size_t out_cap,

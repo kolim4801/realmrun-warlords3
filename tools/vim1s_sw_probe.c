@@ -25,8 +25,8 @@
  *
  * Build (cross, against the board Debian SDL2 2.30.0 sysroot):
  *   aarch64-linux-gnu-gcc -O2 -Wall -Wextra -o sw_probe tools/vim1s_sw_probe.c \
- *     -I/tmp/vim1s-sdlroot/include/SDL2 \
- *     -L/tmp/vim1s-sdlroot/lib -lSDL2 -Wl,--allow-shlib-undefined
+ *     -I/srv/storage/tmp/vim1s-sdlroot/include/SDL2 \
+ *     -L/srv/storage/tmp/vim1s-sdlroot/lib -lSDL2 -Wl,--allow-shlib-undefined
  * Run inside the matched-image chroot with the wayland-0 socket bind
  * (see docs/VIM1S.md wayland-client session log): SDL_VIDEODRIVER=wayland
  * XDG_RUNTIME_DIR=/tmp/wl WAYLAND_DISPLAY=wayland-0 ./sw_probe <mode>

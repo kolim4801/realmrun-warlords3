@@ -240,7 +240,7 @@ static void build_fixture(char *out_data_dir, size_t cap,
                           char *out_save, size_t sv,
                           int with_mainscr, int with_intro)
 {
-    /* honour $TMPDIR ; when unset fall back to the current directory - never /tmp (RAM tmpfs policy) */
+    /* honour $TMPDIR (set to the big disk on aio-rs); when unset fall back to the current directory - never /tmp (RAM tmpfs policy) */
     const char *tmp = getenv("TMPDIR");
     char tmpl[1200];
     snprintf(tmpl, sizeof(tmpl), "%s/realmrun-guiloop-XXXXXX",

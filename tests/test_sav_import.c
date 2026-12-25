@@ -126,7 +126,7 @@ int main(void)
     buf[sides_off + 7u * 504u + 4u] = 'N';
 
     /* 2. Build a matching 32x32 scenario via clean-room editor & import SAV */
-    const char *base_dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const char *base_dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/srv/storage/tmp";
     char tmpl[512];
     snprintf(tmpl, sizeof(tmpl), "%s/realmrun-sav-XXXXXX", base_dir);
     char *dir = mkdtemp(tmpl);

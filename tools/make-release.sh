@@ -71,10 +71,7 @@ if [ -z "$engine" ]; then
     [ "$arch" = "$host" ] || { echo "make-release: building $arch needs an $arch host (or pass --engine)" >&2; exit 1; }
     bdir="$out/build-$arch"
     repro="-ffile-prefix-map=$root=. -ffile-prefix-map=$bdir=."
-    mtune_opt=OFF
-    [ "$arch" != aarch64 ] || mtune_opt=ON
-    cmake -S "$root" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_FLAGS="$repro" -DREALMRUN_TUNE_A35=OFF -DREALMRUN_MTUNE_A35="$mtune_opt" >/dev/null
+    cmake -S "$root" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="$repro" >/dev/null
     cmake --build "$bdir" --target realmrun
     engine="$bdir/realmrun"
 fi

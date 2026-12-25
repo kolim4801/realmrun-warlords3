@@ -59,7 +59,7 @@ static void test_save_slots_scan(void)
 {
     static char tmpl[512];
     snprintf(tmpl, sizeof(tmpl), "%s/realmrun-uiw-XXXXXX",
-             getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+             getenv("TMPDIR") ? getenv("TMPDIR") : "/srv/storage/tmp");
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
     if (!dir) return;

@@ -6,7 +6,7 @@ usage() {
     printf '%s\n' 'Usage: tools/build-windows.sh [--version V] [--out DIR]'
 }
 
-ver=1.9.0
+ver=1.10.0
 out=dist-win64
 while [ "$#" -gt 0 ]; do
     case "$1" in

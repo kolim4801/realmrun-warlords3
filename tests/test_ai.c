@@ -218,6 +218,45 @@ static int spawn_land_stack(realmrun_game *g, int side, unsigned x, unsigned y, 
 /* Tests                                                                */
 /* ------------------------------------------------------------------ */
 
+static void test_threatened_city_walls(void)
+{
+    char dir[1024];
+    const city_spec cs[] = {
+        {"Home", 1, 1, 10, "foot", 1},
+        {"Other", 1, 2, 10, "foot", 1},
+    };
+    const int active[] = {1, 2};
+    realmrun_scenario *scn = open_fixture(dir, 16, 16, 16, NULL, cs, 2, active, 2);
+    if (scn) {
+        /* Nearby, outside radius, low difficulty, and peaceful neighbour. */
+        for (int test = 0; test < 4; test++) {
+            realmrun_game *g = calloc(1, sizeof(*g));
+            realmrun_game_config cfg = base_cfg();
+            cfg.lookup = realmrun_unit_spec_neutral;
+            CHECK(realmrun_game_init(g, scn, &cfg) == REALMRUN_OK);
+            g->sides[1].treasury = 500;
+            int ci = city_index_at(g, 1, 1);
+            int other = city_index_at(g, 1, 2);
+            unsigned before = g->cities.cities[ci].defence;
+            unsigned other_before = g->cities.cities[other].defence;
+            spawn_land_stack(g, 2, test == 1 ? 8 : 7, 1, 0);
+            realmrun_diplo_state diplo;
+            realmrun_diplo_init(&diplo, g->side_count);
+            realmrun_ai_config ai = {.difficulty = test == 2 ? 1 : 2,
+                                     .diplo = test == 3 ? &diplo : NULL};
+            CHECK(realmrun_ai_take_turn(g, 1, &ai, &g->rng, NULL) == REALMRUN_OK);
+            CHECK(g->cities.cities[ci].defence ==
+                  (test == 0 ? (before + 100u > 255u ? 255u : before + 100u) : before));
+            CHECK(g->cities.cities[other].defence == other_before);
+            CHECK(g->sides[1].treasury == (test == 0 ? 400 : 500));
+            realmrun_game_free(g);
+            free(g);
+        }
+        realmrun_scenario_close(scn);
+    }
+    cleanup_fixture(dir);
+}
+
 /* Production is selected for idle owned cities; nothing moves with no stacks. */
 static void test_production(void)
 {
@@ -2487,6 +2526,7 @@ static void test_null_safety(void)
 
 int main(void)
 {
+    test_threatened_city_walls();
     test_production();
     test_capture_neutral();
     test_no_impassable_detour();

@@ -245,6 +245,7 @@ realmrun_err realmrun_path_find_fog_blocked_scratch(
     size_t *out_len, uint32_t *out_cost,
     realmrun_path_scratch *scratch);
 
+/* max_cost == 0 is uncapped; source == destination yields one point at cost 0. */
 realmrun_err realmrun_path_find_fog_blocked_turn_scratch(
     const realmrun_map *m,
     const realmrun_move_cost_table *t,
@@ -317,6 +318,19 @@ realmrun_err realmrun_path_flood_scratch_slot0(const realmrun_map *m,
                                                uint32_t max_cost,
                                                realmrun_path_scratch *scratch,
                                                realmrun_path_flood *out);
+
+/* Fog, occupancy and turn-aware flood. Scratch must accommodate the largest
+ * finite terrain/unknown step plus max(turn_budget, turn_max_mp), with a
+ * minimum step of 1 when turn-aware. max_cost == 0 is uncapped. */
+realmrun_err realmrun_path_flood_fog_blocked_turn_scratch(
+    const realmrun_map *m, const realmrun_move_cost_table *t,
+    realmrun_move_type mt, int slot0_mode,
+    realmrun_tile_explored_fn is_explored, const void *explored_ctx,
+    uint16_t unk_cost, realmrun_tile_explored_fn is_blocked,
+    const void *blocked_ctx, realmrun_tile_blocked_fn is_turn_blocked,
+    const void *turn_blocked_ctx, uint32_t turn_budget, uint32_t turn_max_mp,
+    unsigned sx, unsigned sy, uint32_t max_cost,
+    realmrun_path_scratch *scratch, realmrun_path_flood *out);
 
 /* Reconstructs the least-cost route from the flood source to (dx,dy) out of a
  * completed flood (`fl`, from realmrun_path_flood_scratch). On success fills

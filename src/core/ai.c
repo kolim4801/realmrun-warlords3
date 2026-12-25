@@ -2186,6 +2186,21 @@ static void ai_manage_cities_tactical(realmrun_game *g, int side, int difficulty
             (void)realmrun_game_upgrade_city(g, up_ci);
     }
 
+    /* Reinforce at most one city with a nearby hostile stack. */
+    if (g->sides[side].treasury >= 500) {
+        for (int ci = 0; ci < g->cities.count; ci++) {
+            const realmrun_city *c = &g->cities.cities[ci];
+            if (c->razed || c->side != side || c->defence == 255u) continue;
+            for (int si = 0; si < REALMRUN_STACK_POOL; si++) {
+                const realmrun_stack *s = realmrun_stack_at_const(&g->stacks, si);
+                if (!s || s->side == side || !side_is_hostile(diplo, side, s->side) ||
+                    ai_chebyshev(s->x, s->y, c->x, c->y) > 6u) continue;
+                (void)realmrun_game_upgrade_walls(g, ci);
+                goto walls_done;
+            }
+        }
+    }
+walls_done:
     /* Buy a stronger production unit slot when still wealthy (>= 600g). */
     ai_buy_stronger_slot_if_rich(g, side, diplo);
 

@@ -50,7 +50,6 @@ endif()
 # only turn on when building specifically for an A35-class SoC. Applied to all
 # realmrun targets via realmrun_apply_tune() below.
 option(REALMRUN_TUNE_A35 "Tune for ARM Cortex-A35 (-mcpu=cortex-a35)" OFF)
-option(REALMRUN_MTUNE_A35 "Schedule portable ARM64 builds for Cortex-A35 (-mtune=cortex-a35)" OFF)
 option(REALMRUN_LTO "Enable link-time optimization in Release builds" ON)
 
 if(REALMRUN_LTO AND NOT REALMRUN_SANITIZE)
@@ -63,31 +62,28 @@ if(REALMRUN_LTO AND NOT REALMRUN_SANITIZE)
     endif()
 endif()
 
-include(CheckCCompilerFlag)
-set(_rr_tune_flag "")
-if(REALMRUN_TUNE_A35 AND REALMRUN_MTUNE_A35)
-    message(FATAL_ERROR "REALMRUN_TUNE_A35 and REALMRUN_MTUNE_A35 are mutually exclusive; set at most one to ON")
-endif()
-if(REALMRUN_TUNE_A35)
-    check_c_compiler_flag("-mcpu=cortex-a35" REALMRUN_HAVE_MCPU_A35)
-    if(NOT REALMRUN_HAVE_MCPU_A35)
-        message(FATAL_ERROR "REALMRUN_TUNE_A35=ON requested, but C compiler ${CMAKE_C_COMPILER} rejected -mcpu=cortex-a35")
-    endif()
-    set(_rr_tune_flag "-mcpu=cortex-a35")
-elseif(REALMRUN_MTUNE_A35)
-    check_c_compiler_flag("-mtune=cortex-a35" REALMRUN_HAVE_MTUNE_A35)
-    if(NOT REALMRUN_HAVE_MTUNE_A35)
-        message(FATAL_ERROR "REALMRUN_MTUNE_A35=ON requested, but C compiler ${CMAKE_C_COMPILER} rejected -mtune=cortex-a35")
-    endif()
-    set(_rr_tune_flag "-mtune=cortex-a35")
+set(REALMRUN_DEFAULT_MTUNE_A35 OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    set(REALMRUN_DEFAULT_MTUNE_A35 ON)
 endif()
 
-# Applies -mcpu=cortex-a35 (REALMRUN_TUNE_A35) or -mtune=cortex-a35 (REALMRUN_MTUNE_A35)
-# to `target` when explicitly requested and accepted by the configured C compiler.
+include(CheckCCompilerFlag)
+if(REALMRUN_TUNE_A35)
+    check_c_compiler_flag("-mcpu=cortex-a35" REALMRUN_HAVE_MCPU_A35)
+elseif(REALMRUN_DEFAULT_MTUNE_A35)
+    check_c_compiler_flag("-mtune=cortex-a35" REALMRUN_HAVE_MTUNE_A35)
+endif()
+
+# Selects Cortex-A35 instructions when requested, or portable A35 tuning on
+# supported non-Apple ARM64 compilers by default.
 function(realmrun_apply_tune target)
-    if(_rr_tune_flag)
+    if(REALMRUN_TUNE_A35 AND REALMRUN_HAVE_MCPU_A35)
         target_compile_options(${target} PRIVATE
-            $<$<COMPILE_LANGUAGE:C>:${_rr_tune_flag}>)
+            $<$<COMPILE_LANGUAGE:C>:-mcpu=cortex-a35>)
+    elseif(NOT REALMRUN_TUNE_A35 AND REALMRUN_DEFAULT_MTUNE_A35 AND REALMRUN_HAVE_MTUNE_A35)
+        target_compile_options(${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-mtune=cortex-a35>)
     endif()
     if(REALMRUN_LTO AND NOT REALMRUN_SANITIZE AND REALMRUN_IPO_OK)
         set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)

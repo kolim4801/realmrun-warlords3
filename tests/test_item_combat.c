@@ -206,13 +206,13 @@ static void write_file(const char *dir, const char *name,
 }
 
 /* Minimal synthetic scenario (mirrors tests/test_game_attack.c). Scratch dir
- * policy: honor TMPDIR, else the server canonical /tmp when
+ * policy: honor TMPDIR, else the server canonical /srv/storage/tmp when
  * writable, else /tmp as a last resort (macOS portability). */
 static realmrun_scenario *open_fixture(char *dir_out)
 {
     const char *base = getenv("TMPDIR");
     if (!base || !base[0] || access(base, W_OK) != 0) {
-        base = (access("/tmp", W_OK) == 0) ? "/tmp"
+        base = (access("/srv/storage/tmp", W_OK) == 0) ? "/srv/storage/tmp"
                                                        : "/tmp";
     }
     char tmpl[1024];

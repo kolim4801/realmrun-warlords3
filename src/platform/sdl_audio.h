@@ -23,6 +23,7 @@
  * buffer is processed in chunks of at most this, so the obtained SDL buffer
  * size does not have to be known at compile time. */
 #define REALMRUN_SDL_AUDIO_CHUNK 2048
+#define REALMRUN_SDL_AUDIO_RING_FRAMES 65536u
 
 /* Tagged so src/platform/sdl_loop.h can forward-declare the borrowed pointer
  * (T-M2-04 runtime wiring) without pulling SDL into that header. */
@@ -32,32 +33,39 @@ typedef struct realmrun_sdl_audio {
     int               hidden;
     int               unfocused;
     realmrun_mixer    mixer;
-    realmrun_music    music;
-    realmrun_music    fadeout_music;
-    int               fadeout_active;
+    realmrun_music    music;   /* playback status for frontend rotation */
     realmrun_movie_audio movie;   /* movie sink -> music slot (T-M2-04/05) */
     const realmrun_vfs *vfs;      /* for music track lookup; may be NULL */
     SDL_mutex        *load_mu;
     SDL_cond         *load_cv;
     SDL_Thread       *load_thread;
     int               load_running;
+    int               load_quit;
+    int               cmd_stop;
     int               load_queued;
-    uint64_t          load_queued_gen;
     int               load_queued_track;
     int               load_queued_loop;
-    uint32_t          load_queued_rate;
+    int               load_queued_sync;
     char              load_queued_path[1024];
     int               load_ready;
     int               load_err;
     int               load_track;
     int               last_async_failed_track;
     int               rotation_remaining;
-    realmrun_music    load_staged;
     uint64_t          load_gen;
     uint64_t          load_done_gen;
     Uint32            wake_event_type;
+    int               music_status_track;
+    int               music_status_loop;
+    int               music_status_playing;
+    int               music_status_changed;
+    int               music_status_eof;
+    int16_t          *ring_buf;
+    SDL_atomic_t      ring_read;
+    SDL_atomic_t      ring_write;
+    SDL_atomic_t      ring_reset_req;
+    SDL_atomic_t      ring_paused;
     int16_t           music_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
-    int16_t           fadeout_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
     int16_t           movie_scratch[REALMRUN_SDL_AUDIO_CHUNK * 2];
 } realmrun_sdl_audio;
 
@@ -71,7 +79,7 @@ realmrun_err realmrun_sdl_audio_open(realmrun_sdl_audio *a, const realmrun_vfs *
 
 void realmrun_sdl_audio_close(realmrun_sdl_audio *a);
 
-/* Reap a finished fadeout decoder on the main thread. */
+/* Publish music playback status and collect asynchronous load results. */
 void realmrun_sdl_audio_pump(realmrun_sdl_audio *a);
 int realmrun_sdl_audio_take_async_failure(realmrun_sdl_audio *a, int *out_track);
 
@@ -79,7 +87,6 @@ int realmrun_sdl_audio_take_async_failure(realmrun_sdl_audio *a, int *out_track)
  * or -1. `snd` and its PCM must outlive playback. */
 int  realmrun_sdl_audio_play_sfx(realmrun_sdl_audio *a, const realmrun_sound *snd, int vol, int loop);
 
-/* Thread-safe music controls (lock the device around the core call). */
 realmrun_err realmrun_sdl_audio_play_music(realmrun_sdl_audio *a, int track, int loop);
 /* Music loading controls and pump are called from the main thread. Call
  * cancel_pending before SDL_Quit() whenever async loading has been used.

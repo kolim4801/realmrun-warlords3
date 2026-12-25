@@ -576,6 +576,89 @@ static void test_cost_table_from_terrain(void)
     CHECK(realmrun_move_tile_cost_slot0(&t, REALMRUN_MOVE_LAND, &rm, 0, 0) == 1u);
 }
 
+static int tile_mask(const void *ctx, unsigned x, unsigned y)
+{
+    const uint8_t *mask = ctx;
+    return mask[y * MW + x] != 0;
+}
+
+static void test_fog_turn_flood(void)
+{
+    realmrun_move_cost_table t;
+    build_table(&t);
+    uint8_t explored[MW * MH], blocked[MW * MH], turn_blocked[MW * MH];
+    memset(explored, 1, sizeof(explored));
+    memset(blocked, 0, sizeof(blocked));
+    memset(turn_blocked, 0, sizeof(turn_blocked));
+    explored[1 * MW + 2] = 0;
+    explored[2 * MW + 3] = 0; /* unknown wall becomes traversable */
+    blocked[2 * MW + 2] = 1;
+    turn_blocked[1 * MW + 1] = 1;
+    size_t need = realmrun_path_scratch_bytes(MW * MH, 16);
+    void *buf = malloc(need);
+    CHECK(buf != NULL);
+    if (!buf) return;
+    realmrun_path_scratch scratch = { buf, need };
+    realmrun_path_flood fl;
+    for (unsigned scenario = 0; scenario < 6; scenario++) {
+        uint32_t budget = scenario == 0 ? 0u : 3u;
+        uint32_t max_mp = scenario == 0 ? 0u : 4u;
+        uint32_t cap = scenario == 5 ? 5u : 0u;
+        unsigned sx = scenario == 4 ? 2u : 0u;
+        unsigned sy = scenario == 4 ? 2u : 0u;
+        realmrun_tile_blocked_fn turn_fn = scenario == 2 ? tile_mask : NULL;
+        uint16_t unknown = scenario == 3 ? REALMRUN_COST_IMPASSABLE : 5u;
+        CHECK(realmrun_path_flood_fog_blocked_turn_scratch(
+            &g_m, &t, REALMRUN_MOVE_LAND, scenario == 1, tile_mask, explored,
+            unknown, tile_mask, blocked, turn_fn, turn_blocked, budget, max_mp,
+            sx, sy, cap, &scratch, &fl) == REALMRUN_OK);
+        for (unsigned y = 0; y < MH; y++) for (unsigned x = 0; x < MW; x++) {
+            realmrun_point a[MW * MH], b[MW * MH];
+            size_t na = 0, nb = 0;
+            uint32_t ca = 0, cb = 0;
+            realmrun_err ea = realmrun_path_find_fog_blocked_turn_scratch(
+                &g_m, &t, REALMRUN_MOVE_LAND, scenario == 1, tile_mask, explored,
+                unknown, tile_mask, blocked, turn_fn, turn_blocked, budget, max_mp,
+                sx, sy, x, y, cap, a, MW * MH, &na, &ca, NULL);
+            realmrun_err eb = realmrun_path_flood_route(&fl, x, y, b, MW * MH, &nb, &cb);
+            CHECK(ea == eb);
+            if (ea == REALMRUN_OK && eb == REALMRUN_OK) {
+                CHECK(na == nb && ca == cb);
+                if (na == nb) CHECK(memcmp(a, b, na * sizeof(*a)) == 0);
+                if (x == sx && y == sy) CHECK(na == 1 && ca == 0);
+            }
+        }
+        if (scenario != 4) {
+            realmrun_point p[MW * MH];
+            size_t len = 0;
+            CHECK(realmrun_path_flood_route(&fl, 2, 2, p, MW * MH, &len, NULL) ==
+                  REALMRUN_E_NOT_FOUND);
+        }
+    }
+    {
+        realmrun_point p[MW * MH];
+        size_t len = 0;
+        uint32_t normal = 0, delayed = 0;
+        CHECK(realmrun_path_flood_fog_blocked_turn_scratch(
+            &g_m, &t, REALMRUN_MOVE_LAND, 0, tile_mask, explored, 5,
+            tile_mask, blocked, NULL, NULL, 3, 4, 0, 0, 0, &scratch, &fl) == REALMRUN_OK);
+        CHECK(realmrun_path_flood_route(&fl, 1, 1, p, MW * MH, &len, &normal) == REALMRUN_OK);
+        CHECK(realmrun_path_flood_fog_blocked_turn_scratch(
+            &g_m, &t, REALMRUN_MOVE_LAND, 0, tile_mask, explored, 5,
+            tile_mask, blocked, tile_mask, turn_blocked, 3, 4, 0, 0, 0,
+            &scratch, &fl) == REALMRUN_OK);
+        CHECK(realmrun_path_flood_route(&fl, 1, 1, p, MW * MH, &len, &delayed) == REALMRUN_OK);
+        CHECK(delayed > normal);
+    }
+    CHECK(realmrun_path_flood_fog_blocked_turn_scratch(
+        &g_m, &t, REALMRUN_MOVE_LAND, 0, tile_mask, explored, 0, NULL, NULL,
+        NULL, NULL, 0, 0, 0, 0, 0, &scratch, &fl) == REALMRUN_E_INVALID);
+    CHECK(realmrun_path_flood_fog_blocked_turn_scratch(
+        &g_m, &t, REALMRUN_MOVE_LAND, 0, NULL, NULL, 0, NULL, NULL,
+        NULL, NULL, UINT32_MAX, 0, 0, 0, 0, &scratch, &fl) == REALMRUN_E_INVALID);
+    free(buf);
+}
+
 int main(void)
 {
     build_map();
@@ -588,6 +671,7 @@ int main(void)
     test_determinism();
     test_path_scratch();
     test_scratch_overflow();
+    test_fog_turn_flood();
     test_path_find_trivial_and_invalid();
     test_slot0_overlay_cost();
     test_slot0_terrain_and_mountain_pass();

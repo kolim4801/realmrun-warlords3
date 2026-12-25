@@ -29,18 +29,15 @@ int main(void)
     if (realmrun_sdl_audio_open(&a, NULL, 22050, 0) != REALMRUN_OK)
         return 77;
     CHECK(a.dev != 0);
+    CHECK(a.ring_buf != NULL);
+    CHECK(SDL_AtomicGet(&a.ring_read) == SDL_AtomicGet(&a.ring_write));
     CHECK(realmrun_sdl_audio_play_music(&a, 1, 1) == REALMRUN_E_NOT_FOUND);
     realmrun_sdl_audio_set_wake_event(&a, SDL_USEREVENT);
     CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_E_NOT_FOUND);
     realmrun_sdl_audio_pump(&a);
-    CHECK(a.fadeout_active == 0);
-    SDL_LockAudioDevice(a.dev);
-    a.fadeout_active = 1;
-    a.fadeout_music.playing = 0;
-    SDL_UnlockAudioDevice(a.dev);
-    realmrun_sdl_audio_pump(&a);
-    CHECK(a.fadeout_active == 0);
     realmrun_sdl_audio_stop_music(&a);
+    realmrun_sdl_audio_pump(&a);
+    CHECK(a.music.playing == 0);
 
     /* A playable mono 16-bit sound (the format realmrun_sound_from_wav
      * accepts): one full second of PCM, so the parallel audio callback cannot
@@ -73,8 +70,17 @@ int main(void)
      * device itself, then resumes. */
     realmrun_sdl_audio_set_hidden(&a, 1);
     CHECK(a.mixer.paused == 1);
+    CHECK(SDL_AtomicGet(&a.ring_paused) == 1);
+    realmrun_sdl_audio_set_unfocused(&a, 1);
     realmrun_sdl_audio_set_hidden(&a, 0);
+    CHECK(SDL_AtomicGet(&a.ring_paused) == 1);
+    realmrun_sdl_audio_set_unfocused(&a, 0);
     CHECK(a.mixer.paused == 0);
+    CHECK(SDL_AtomicGet(&a.ring_paused) == 0);
+    realmrun_sdl_audio_set_unfocused(&a, 1);
+    CHECK(SDL_AtomicGet(&a.ring_paused) == 1);
+    realmrun_sdl_audio_set_unfocused(&a, 0);
+    CHECK(SDL_AtomicGet(&a.ring_paused) == 0);
 
     /* Volume setters clamp, they never crash on out-of-range input. */
     realmrun_sdl_audio_set_volumes(&a, 0, 9999, -5);
@@ -114,7 +120,7 @@ int main(void)
                     CHECK(realmrun_sdl_audio_play_music_async(&a, 2, 1) == REALMRUN_E_NOT_FOUND);
                     CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
                     SDL_LockMutex(a.load_mu);
-                    while (a.load_running) SDL_CondWait(a.load_cv, a.load_mu);
+                    while (a.load_queued || a.load_running) SDL_CondWait(a.load_cv, a.load_mu);
                     SDL_UnlockMutex(a.load_mu);
                     realmrun_sdl_audio_pump(&a);
                     int failed_track = 0;
@@ -132,12 +138,17 @@ int main(void)
                     SDL_LockMutex(a.load_mu);
                     CHECK(!a.load_queued && !a.load_ready);
                     SDL_UnlockMutex(a.load_mu);
-                    CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    for (int i = 0; i < 32; ++i) {
+                        CHECK(realmrun_sdl_audio_play_music_async(&a, 2, 1) == REALMRUN_E_NOT_FOUND);
+                        CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    }
                     realmrun_sdl_audio_cancel_pending(&a);
+                    CHECK(a.load_thread == NULL);
                     SDL_LockMutex(a.load_mu);
-                    CHECK(a.load_thread == NULL && !a.load_queued && !a.load_ready);
+                    CHECK(!a.load_running && !a.load_queued && !a.load_ready);
                     SDL_UnlockMutex(a.load_mu);
                     CHECK(realmrun_sdl_audio_play_music_async(&a, 1, 1) == REALMRUN_OK);
+                    CHECK(a.load_thread != NULL);
                     realmrun_sdl_audio_close(&a);
                     CHECK(a.dev == 0 && a.load_mu == NULL);
                 } else {

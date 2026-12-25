@@ -1208,7 +1208,7 @@ except `production-time`; the "min" preset keeps only fix/ux groups plus `ai-ski
 
 **realmrun defaults (D-011):** `codepatch_fixes=on` (master, advanced off-switch); per group an advanced key
 `codepatch.<group>` (group = W3CP name without `wl3-`), defaults = **W3CP shipped cfg** (all on except
-`production-time`). Open question: shipped cfg vs "min" as our default. `codepatch_fixes=off` must give vanilla
+`production-time`). Open for Ziji (?): shipped cfg vs "min" as our default. `codepatch_fixes=off` must give vanilla
 behaviour exactly (L3 parity runs against the Proton handheld install, which has **no** W3CP, always use `off`).
 Version 1.q9 note [R]: W3CP never patches save files; realmrun applies changed *creation* values (hero hits,
 garrisons) only when the object is created, like W3CP.
@@ -1887,7 +1887,7 @@ and codes only.
 2026-11-16. Role: clean-room spec; engine: GLM-5.3 (ZCode). Method: LEGAL.md §4 observation/structure
 measurement of DATA files only — own compiled-C analyzer over the owner Frontier install copy (25/25 scenario
 `TERRAIN.DAT`, 5 distinct terrain-set blobs, all 508 B; pulled via the Mac reverse tunnel, processed under
-`/tmp` only, nothing committed). No decompilation. **No original tag text beyond the generic
+`/srv/storage/tmp` only, nothing committed). No decompilation. **No original tag text beyond the generic
 type-family substrings already documented, cost tables or payload bytes are reproduced — only offsets, counts,
 ranges and the cost scale.** Findings:
 - **Per-slot cost table @204..247**: a FIXED 22-entry `u16`-LE small-int table at offset 204 (extent constant
@@ -2022,7 +2022,7 @@ The two install-root `.w3c` are **self-contained, distributable campaign package
 
 No `*.SAV` exist anywhere in the owner install (the `Netsaves/` and `Saves/` dirs are empty), so the
 save-game format could not be measured here. **The SAV half of S-M6-01 stays open `(?)`: needs an
-owner-made save produced via Proton**, then a follow-on struct pass.
+owner-made save produced via Proton (Ziji step)**, then a follow-on struct pass.
 
 ### Synthetic-fixture recipe (for T-M6-04 — never copy game bytes/names; invented 8.3 codes only)
 
@@ -3745,7 +3745,7 @@ the Wine prefix (`wine: '…' is not owned by you`), the Frontier install ships 
 editor exe** (editors live inside `Darklord.exe`, but the Campaign Editor Start-Menu shortcut
 target is absent from this install), and the Claw SSH route rejected all configured keys on
 2026-11-16. Prepared for the follow-up slice: full install copy (290 MB, MUSIC excluded) at
-`/tmp/w3-reward-meas/` with `ddraw.ini` preset to `renderer=gdi, windowed=true`
+`/srv/storage/tmp/w3-reward-meas/` with `ddraw.ini` preset to `renderer=gdi, windowed=true`
 (Xvfb `:79`, 800×600×16).
 
 

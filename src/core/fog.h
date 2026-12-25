@@ -60,6 +60,8 @@ typedef struct {
     unsigned width, height;
     size_t   cells;   /* width*height */
     size_t   stride;  /* bytes per side bitset = (cells+7)/8 */
+    uint64_t id;  /* unique instance ID assigned in init */
+    uint64_t gen; /* starts at 1 in init; incremented on every mutation */
     uint8_t *bits;    /* owned: explored[side_count] then visible[side_count] */
     uint8_t *own_bits; /* private owned explored[side_count] then visible[side_count], never polluted by ally imports */
     uint8_t *ally_matrix; /* owned: side_count by side_count, rows are destinations */

@@ -56,6 +56,31 @@ static void check(int w, int h, int factor)
     }
 }
 
+static void check_strips(int w, int h, int factor)
+{
+    size_t bytes = 4u*(size_t)w*h*factor*factor;
+    int half = h/2;
+    size_t top_cap = (size_t)(w+4)*(half+4);
+    size_t bottom_cap = (size_t)(w+4)*(h-half+4);
+    uint8_t pal[768], idx[w*h], expected[bytes], actual[bytes];
+    int32_t top[top_cap], bottom[bottom_cap];
+    for (int i = 0; i < 768; ++i) pal[i] = (uint8_t)(i*73 + i/7);
+    for (int i = 0; i < w*h; ++i) idx[i] = (uint8_t)(i*31 + i/w*17 + (i%w)/3);
+    assert(realmrun_xbr_scale_indexed_rect(idx, pal, w, h, expected, factor, 0, 0, w, h));
+    memset(actual, 0xab, bytes);
+    assert(!realmrun_xbr_scale_indexed_rect_scratch(idx, pal, w, h, actual, factor,
+                                                    0, 0, w, half, top, top_cap-1));
+    assert(realmrun_xbr_scale_indexed_rect_scratch(idx, pal, w, h, actual, factor,
+                                                   0, 0, w, half, top, top_cap));
+    assert(realmrun_xbr_scale_indexed_rect_scratch(idx, pal, w, h, actual, factor,
+                                                   0, half, w, h-half, bottom, bottom_cap));
+    assert(!memcmp(expected, actual, bytes));
+    memset(actual, 0xab, bytes);
+    assert(realmrun_xbr_scale_indexed_rect_scratch(idx, pal, w, h, actual, factor,
+                                                   0, 0, w, h, NULL, 0));
+    assert(!memcmp(expected, actual, bytes));
+}
+
 static void check_indexed(int factor)
 {
     enum { W = 79, H = 71, GUARD = 16 };
@@ -105,6 +130,9 @@ int main(void)
         check(9, 1, factor);
         check(11, 9, factor);
         check_indexed(factor);
+        check_strips(37, 29, factor);
+        check_strips(64, 45, factor);
+        check_strips(79, 71, factor);
     }
     realmrun_xbr_free_scratch();
     puts("xbr_cpu: OK");

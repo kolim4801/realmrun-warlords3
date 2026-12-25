@@ -250,7 +250,7 @@ realmrun_err realmrun_combat_effects_resolve(const realmrun_combat_unit *striker
 /* --- P3-EFFECT-TOKEN-ATTACH / P3-EFFECT-CODE-CENSUS: code -> token ------- */
 
 /* CENSUS-MEASURED rows (2026-11-17, owner Frontier install copy
- * /tmp/w3-reward-meas, DATA observation per LEGAL §4): the
+ * /srv/storage/tmp/w3-reward-meas, DATA observation per LEGAL §4): the
  * shipped .SPL descriptions name their EffectSlots in file order (order
  * alignment proven by Chain Lightning/Song of Life/Fortifying Ward/Storm
  * Song/Chaos Seed), the .ITM artefacts corroborate by name+prose, and the
