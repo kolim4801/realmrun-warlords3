@@ -12,6 +12,7 @@
 
 static void check_new_defaults(const realmrun_options *opt)
 {
+    CHECK(opt->audio_mode == REALMRUN_AUDIO_SUBTLE_HALL);
     CHECK(opt->scale_mode == REALMRUN_SCALE_FIT);
     CHECK(opt->crt_scanlines == 1); /* default display filter is CRT */
     CHECK(opt->edge_scroll == 1);
@@ -177,6 +178,19 @@ static void test_display_mode(void)
 int main(void)
 {
     realmrun_options opt;
+    realmrun_options_default(&opt);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_SUBTLE_HALL);
+    opt.audio_mode = -5;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_CLASSIC);
+    opt.audio_mode = 99;
+    realmrun_options_clamp(&opt);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_EAX_HALL);
+    CHECK(strcmp(realmrun_audio_mode_name(REALMRUN_AUDIO_CLASSIC), "Classic") == 0);
+    CHECK(strcmp(realmrun_audio_mode_name(REALMRUN_AUDIO_SUBTLE_HALL), "Subtle Hall") == 0);
+    CHECK(strcmp(realmrun_audio_mode_name(REALMRUN_AUDIO_EAX_HALL), "EAX Stone Hall") == 0);
+    CHECK(strcmp(realmrun_audio_mode_name(-1), "Subtle Hall") == 0);
+    CHECK(strcmp(realmrun_audio_mode_name(99), "Subtle Hall") == 0);
     realmrun_options_default(&opt);
     CHECK(opt.master_vol == 100);
     CHECK(opt.sfx_vol == 100);
@@ -371,6 +385,12 @@ int main(void)
     realmrun_options_clamp(&opt); /* save() writes the clamped / reconciled copy */
 
     realmrun_options loaded;
+    for (int mode = 0; mode < REALMRUN_AUDIO_MODE_COUNT; ++mode) {
+        opt.audio_mode = mode;
+        CHECK(realmrun_options_save(&opt, path) == REALMRUN_OK);
+        CHECK(realmrun_options_load(&loaded, path) == REALMRUN_OK);
+        CHECK(loaded.audio_mode == mode);
+    }
     for (int enabled = 0; enabled <= 1; ++enabled) {
         opt.vsync = enabled;
         opt.smooth_motion = 1 - enabled;

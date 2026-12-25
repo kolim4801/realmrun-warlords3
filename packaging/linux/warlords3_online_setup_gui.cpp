@@ -23,7 +23,7 @@
 #include <vector>
 
 #ifndef WARLORDS3_SETUP_VERSION
-#define WARLORDS3_SETUP_VERSION "1.10.0"
+#define WARLORDS3_SETUP_VERSION "1.11.0"
 #endif
 
 static const uint64_t FONT8X8[95] = {
@@ -440,7 +440,20 @@ static void run_install_worker(WizardState* st) {
     std::string pkg_dir;
     TempDirGuard temp_guard;
 
-    if (embedded_pkg && dir_exists(embedded_pkg) && file_exists(std::string(embedded_pkg) + "/install")) {
+    bool embedded_ok = embedded_pkg && dir_exists(embedded_pkg) && file_exists(std::string(embedded_pkg) + "/install");
+    if (embedded_ok && file_exists(std::string(embedded_pkg) + "/VERSION")) {
+        std::ifstream version_file(std::string(embedded_pkg) + "/VERSION");
+        std::string token;
+        bool arch_matches = false;
+        while (version_file >> token) {
+            if (token == "linux-" + arch) arch_matches = true;
+        }
+        if (!arch_matches) {
+            st->add_log("WARNING: Embedded package VERSION architecture mismatch (expected linux-" + arch + "); ignoring WARLORDS3_PKG_DIR.");
+            embedded_ok = false;
+        }
+    }
+    if (embedded_ok) {
         pkg_dir = embedded_pkg;
         st->add_log("Using embedded native 64-bit package (" + arch + ")...");
         st->progress_pct = 55;
@@ -477,19 +490,27 @@ static void run_install_worker(WizardState* st) {
             std::string sum_cmd = "curl -fL -sS --connect-timeout 20 --max-time 60 -o " + shell_quote(sum_file) + " " +
                                   shell_quote(url + ".sha256") + " 2>&1 || wget -q -T 20 -O " + shell_quote(sum_file) +
                                   " " + shell_quote(url + ".sha256") + " 2>&1";
-            std::string expected;
-            if (system(sum_cmd.c_str()) == 0) {
+            auto verify = [&]() {
+                std::string expected;
                 std::ifstream sf(sum_file);
                 sf >> expected;
+                std::string got;
+                std::string hash_cmd = "sha256sum " + shell_quote(tar_file) + " 2>/dev/null";
+                if (FILE* hp = popen(hash_cmd.c_str(), "r")) {
+                    char hb[160] = {0};
+                    if (fgets(hb, sizeof(hb), hp)) got.assign(hb, strcspn(hb, " \t\r\n"));
+                    pclose(hp);
+                }
+                return expected.size() == 64 && got == to_lower(expected);
+            };
+            bool verified = system(sum_cmd.c_str()) == 0 && verify();
+            if (!verified && system("command -v wget >/dev/null 2>&1") == 0) {
+                st->add_log("Checksum verification failed; retrying download with wget...");
+                std::string retry_cmd = "wget -q -T 20 -O " + shell_quote(tar_file) + " " + shell_quote(url) +
+                                        " && wget -q -T 20 -O " + shell_quote(sum_file) + " " + shell_quote(url + ".sha256");
+                verified = system(retry_cmd.c_str()) == 0 && verify();
             }
-            std::string got;
-            std::string hash_cmd = "sha256sum " + shell_quote(tar_file) + " 2>/dev/null";
-            if (FILE* hp = popen(hash_cmd.c_str(), "r")) {
-                char hb[160] = {0};
-                if (fgets(hb, sizeof(hb), hp)) got.assign(hb, strcspn(hb, " \t\r\n"));
-                pclose(hp);
-            }
-            if (expected.size() != 64 || got != to_lower(expected)) {
+            if (!verified) {
                 st->add_log("ERROR: Checksum mismatch or unavailable - download rejected.");
                 st->install_running = false;
                 return;
@@ -499,8 +520,13 @@ static void run_install_worker(WizardState* st) {
         st->progress_pct = 55;
         st->add_log("Download complete. Unpacking native 64-bit engine...");
 
-        std::string untar_cmd = "gzip -dc " + shell_quote(tar_file) + " | tar xf - -C " + shell_quote(temp_guard.path) + " 2>&1";
-        if (system(untar_cmd.c_str()) != 0) {
+        std::string payload_tar = temp_guard.path + "/payload.tar";
+        std::string gzip_cmd = "gzip -dc " + shell_quote(tar_file) + " > " + shell_quote(payload_tar);
+        std::string untar_cmd = "tar xf " + shell_quote(payload_tar) + " -C " + shell_quote(temp_guard.path) + " 2>&1";
+        int unpack_rc = system(gzip_cmd.c_str());
+        if (unpack_rc == 0) unpack_rc = system(untar_cmd.c_str());
+        unlink(payload_tar.c_str());
+        if (unpack_rc != 0) {
             st->add_log("ERROR: Failed to unpack archive.");
             st->install_running = false;
             return;

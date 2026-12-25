@@ -50,6 +50,25 @@ void realmrun_mixer_init(realmrun_mixer *m, uint32_t device_rate, int voice_coun
     m->music_vol = REALMRUN_VOL_UNITY;
     m->seq = 1;
     m->paused = 0;
+    m->audio_mode = REALMRUN_AUDIO_CLASSIC;
+    realmrun_audio_dsp_init(&m->dsp, m->device_rate);
+}
+
+void realmrun_mixer_set_audio_mode(realmrun_mixer *m, int mode)
+{
+    if (!m) return;
+    if (mode < 0) mode = 0;
+    if (mode >= REALMRUN_AUDIO_MODE_COUNT) mode = REALMRUN_AUDIO_MODE_COUNT - 1;
+    m->audio_mode = mode;
+    if (mode == REALMRUN_AUDIO_CLASSIC && m->device_rate) {
+        for (int i = 0; i < m->voice_count; i++) {
+            if (m->voices[i].active && m->voices[i].snd.sample_rate) {
+                m->voices[i].step = ((uint64_t)m->voices[i].snd.sample_rate << PHASE_FRAC_BITS) / m->device_rate;
+                if (m->voices[i].step == 0) m->voices[i].step = 1;
+            }
+        }
+    }
+    realmrun_audio_dsp_set_mode(&m->dsp, mode);
 }
 
 void realmrun_mixer_set_master(realmrun_mixer *m, int vol) { m->master_vol = clamp_vol(vol); }
@@ -74,10 +93,23 @@ static int pick_voice(realmrun_mixer *m)
     return best;
 }
 
-int realmrun_mixer_play(realmrun_mixer *m, const realmrun_sound *snd, int vol, int loop)
+int realmrun_mixer_play_ex(realmrun_mixer *m, const realmrun_sound *snd,
+                           const realmrun_mixer_play_params *params)
 {
-    if (m->voice_count <= 0 || !snd || !snd->pcm || snd->frames == 0) return -1;
+    const realmrun_mixer_play_params defaults = {REALMRUN_VOL_UNITY, 0, 0, 256, 128, 0};
+    if (!params) params = &defaults;
+    if (!m || m->voice_count <= 0 || !m->device_rate || !snd || !snd->pcm || snd->frames == 0) return -1;
     if (snd->sample_rate == 0) return -1;
+
+    int pitch = (m->audio_mode == REALMRUN_AUDIO_CLASSIC || !params->pitch_q8) ? 256 : params->pitch_q8;
+    if (pitch < 224) pitch = 224;
+    if (pitch > 288) pitch = 288;
+    int pan = params->pan;
+    if (pan < -128) pan = -128;
+    if (pan > 127) pan = 127;
+    int send = params->reverb_send;
+    if (send < 0) send = 0;
+    if (send > 255) send = 255;
 
     int idx = pick_voice(m);
     if (idx < 0) return -1;
@@ -85,13 +117,24 @@ int realmrun_mixer_play(realmrun_mixer *m, const realmrun_sound *snd, int vol, i
     realmrun_mixer_voice *v = &m->voices[idx];
     v->snd = *snd;
     v->phase = 0;
-    v->step = ((uint64_t)snd->sample_rate << PHASE_FRAC_BITS) / m->device_rate;
+    v->step = (((uint64_t)snd->sample_rate * (uint64_t)pitch) << (PHASE_FRAC_BITS - 8)) / m->device_rate;
     if (v->step == 0) v->step = 1; /* never stall on an absurd rate ratio */
-    v->vol = clamp_vol(vol);
+    v->vol = clamp_vol(params->vol);
     v->seq = m->seq++;
     v->active = 1;
-    v->loop = loop ? 1 : 0;
+    v->loop = params->loop ? 1 : 0;
+    v->pan = (int16_t)pan;
+    v->reverb_send = (uint8_t)send;
+    v->duck_music = params->duck_music ? 1 : 0;
+    v->low_rate = (snd->bits == 8 || snd->sample_rate <= 16000) ? 1 : 0;
+    v->lpf_l = v->lpf_r = 0;
     return idx;
+}
+
+int realmrun_mixer_play(realmrun_mixer *m, const realmrun_sound *snd, int vol, int loop)
+{
+    const realmrun_mixer_play_params params = {vol, loop, 0, 256, 128, 0};
+    return realmrun_mixer_play_ex(m, snd, &params);
 }
 
 void realmrun_mixer_stop(realmrun_mixer *m, int voice)
@@ -102,6 +145,7 @@ void realmrun_mixer_stop(realmrun_mixer *m, int voice)
 void realmrun_mixer_stop_all(realmrun_mixer *m)
 {
     for (int i = 0; i < m->voice_count; i++) m->voices[i].active = 0;
+    realmrun_audio_dsp_reset(&m->dsp);
 }
 
 int realmrun_mixer_voice_active(const realmrun_mixer *m, int voice)
@@ -156,6 +200,8 @@ void realmrun_mixer_render(realmrun_mixer *m, const int16_t *music, size_t music
 
     for (size_t f = 0; f < frames; f++) {
         int32_t acc_l = 0, acc_r = 0;
+        int32_t wet_l = 0, wet_r = 0;
+        int any_duck = 0;
 
         for (int vi = 0; vi < m->voice_count; vi++) {
             realmrun_mixer_voice *v = &m->voices[vi];
@@ -169,20 +215,50 @@ void realmrun_mixer_render(realmrun_mixer *m, const int16_t *music, size_t music
                 continue; /* this voice has run out before this frame */
             }
 
-            int g = (v->vol * sfx_master) >> 8; /* 0..UNITY */
             int32_t l = interp(&v->snd, phase, 0);
             int32_t r = (v->snd.channels == 2) ? interp(&v->snd, phase, 1) : l;
-            acc_l += (l * g) >> 8;
-            acc_r += (r * g) >> 8;
+            int g = (v->vol * sfx_master) >> 8; /* 0..UNITY */
+            if (m->audio_mode == REALMRUN_AUDIO_CLASSIC) {
+                acc_l += (l * g) >> 8;
+                acc_r += (r * g) >> 8;
+            } else {
+                if (v->low_rate) {
+                    int alpha = m->device_rate <= 24000 ? 200 : 140;
+                    v->lpf_l += ((l - v->lpf_l) * alpha) >> 8;
+                    v->lpf_r += ((r - v->lpf_r) * alpha) >> 8;
+                    l = v->lpf_l; r = v->lpf_r;
+                }
+                int pan_l = v->pan <= 0 ? 256 : 256 - v->pan;
+                int pan_r = v->pan >= 0 ? 256 : 256 + v->pan;
+                int32_t pl = (((l * v->vol) >> 8) * pan_l) >> 8;
+                int32_t pr = (((r * v->vol) >> 8) * pan_r) >> 8;
+                acc_l += (pl * sfx_master) >> 8;
+                acc_r += (pr * sfx_master) >> 8;
+                if (g > 0) {
+                    wet_l += (pl * v->reverb_send) >> 8;
+                    wet_r += (pr * v->reverb_send) >> 8;
+                }
+                if (g > 0 && v->duck_music) any_duck = 1;
+            }
         }
 
+        int duck_q8 = 256;
+        if (m->audio_mode != REALMRUN_AUDIO_CLASSIC) {
+            int32_t rev_l, rev_r;
+            realmrun_audio_dsp_process_reverb(&m->dsp, wet_l, wet_r, &rev_l, &rev_r);
+            acc_l += (rev_l * sfx_master) >> 8;
+            acc_r += (rev_r * sfx_master) >> 8;
+            duck_q8 = realmrun_audio_dsp_duck_step(&m->dsp, any_duck);
+        }
         if (music && f < music_frames) {
-            acc_l += ((int32_t)music[f * 2 + 0] * music_master) >> 8;
-            acc_r += ((int32_t)music[f * 2 + 1] * music_master) >> 8;
+            int32_t ml = ((int32_t)music[f * 2 + 0] * music_master) >> 8;
+            int32_t mr = ((int32_t)music[f * 2 + 1] * music_master) >> 8;
+            acc_l += (ml * duck_q8) >> 8;
+            acc_r += (mr * duck_q8) >> 8;
         }
 
-        out[f * 2 + 0] = sat16(acc_l);
-        out[f * 2 + 1] = sat16(acc_r);
+        out[f * 2 + 0] = m->audio_mode == REALMRUN_AUDIO_CLASSIC ? sat16(acc_l) : realmrun_audio_dsp_limit16(acc_l);
+        out[f * 2 + 1] = m->audio_mode == REALMRUN_AUDIO_CLASSIC ? sat16(acc_r) : realmrun_audio_dsp_limit16(acc_r);
     }
 
     /* Advance / retire voices once, after the block. */

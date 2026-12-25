@@ -20,6 +20,7 @@ void realmrun_options_default(realmrun_options *o)
     o->master_vol  = 100;
     o->sfx_vol     = 100;
     o->music_vol   = 80;
+    o->audio_mode  = REALMRUN_AUDIO_SUBTLE_HALL;
     o->game_speed  = REALMRUN_SPEED_NORMAL;
     o->combat_mode = REALMRUN_COMBAT_FULL;
     o->autosave    = REALMRUN_AUTOSAVE_EVERY_TURN;
@@ -55,6 +56,7 @@ void realmrun_options_clamp(realmrun_options *o)
     o->master_vol  = clamp_i(o->master_vol, 0, 100);
     o->sfx_vol     = clamp_i(o->sfx_vol, 0, 100);
     o->music_vol   = clamp_i(o->music_vol, 0, 100);
+    o->audio_mode  = clamp_i(o->audio_mode, 0, REALMRUN_AUDIO_MODE_COUNT - 1);
     o->game_speed  = clamp_i(o->game_speed, 0, REALMRUN_SPEED_COUNT - 1);
     o->combat_mode = clamp_i(o->combat_mode, 0, REALMRUN_COMBAT_MODE_COUNT - 1);
     o->autosave    = clamp_i(o->autosave, 0, REALMRUN_AUTOSAVE_COUNT - 1);
@@ -181,6 +183,7 @@ realmrun_err realmrun_options_load(realmrun_options *o, const char *path)
         if (strcmp(key, "master_vol") == 0) o->master_vol = iv;
         else if (strcmp(key, "sfx_vol") == 0) o->sfx_vol = iv;
         else if (strcmp(key, "music_vol") == 0) o->music_vol = iv;
+        else if (strcmp(key, "audio_mode") == 0) o->audio_mode = iv;
         else if (strcmp(key, "game_speed") == 0) o->game_speed = iv;
         else if (strcmp(key, "combat_mode") == 0) o->combat_mode = iv;
         else if (strcmp(key, "autosave") == 0) o->autosave = iv;
@@ -252,6 +255,7 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "master_vol = %d\n"
         "sfx_vol = %d\n"
         "music_vol = %d\n"
+        "audio_mode = %d\n"
         "game_speed = %d\n"
         "combat_mode = %d\n"
         "autosave = %d\n"
@@ -274,7 +278,7 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "side_panels = %d\n"
         "vsync = %d\n"
         "smooth_motion = %d\n",
-        c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
+        c.master_vol, c.sfx_vol, c.music_vol, c.audio_mode, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
@@ -296,6 +300,7 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "master_vol = %d" RR_OPTIONS_EOL
         "sfx_vol = %d" RR_OPTIONS_EOL
         "music_vol = %d" RR_OPTIONS_EOL
+        "audio_mode = %d" RR_OPTIONS_EOL
         "game_speed = %d" RR_OPTIONS_EOL
         "combat_mode = %d" RR_OPTIONS_EOL
         "autosave = %d" RR_OPTIONS_EOL
@@ -318,7 +323,7 @@ realmrun_err realmrun_options_save(const realmrun_options *o, const char *path)
         "side_panels = %d" RR_OPTIONS_EOL
         "vsync = %d" RR_OPTIONS_EOL
         "smooth_motion = %d" RR_OPTIONS_EOL,
-        c.master_vol, c.sfx_vol, c.music_vol, c.game_speed, c.combat_mode,
+        c.master_vol, c.sfx_vol, c.music_vol, c.audio_mode, c.game_speed, c.combat_mode,
         c.autosave, c.show_grid, c.show_arrows, c.w3cp_core, c.w3cp_tweaks,
         c.scale_mode, c.crt_scanlines, c.edge_scroll, c.mute_unfocused, c.ai_speed,
         c.end_turn_confirm, c.hover_tooltips, c.ruleset_profile,
@@ -415,5 +420,15 @@ const char *realmrun_display_mode_name(int mode)
     case REALMRUN_DISPLAY_CURVED: return "Curved CRT";
     case REALMRUN_DISPLAY_XBR: return "xBR Smooth";
     default: return "Linear Smooth";
+    }
+}
+
+const char *realmrun_audio_mode_name(int mode)
+{
+    switch (mode) {
+    case REALMRUN_AUDIO_CLASSIC: return "Classic";
+    case REALMRUN_AUDIO_EAX_HALL: return "EAX Stone Hall";
+    case REALMRUN_AUDIO_SUBTLE_HALL:
+    default: return "Subtle Hall";
     }
 }

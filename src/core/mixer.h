@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "audio_dsp.h"
 #include "error.h"
 #include "wav.h"
 
@@ -50,6 +51,9 @@ typedef struct {
     uint32_t       seq;      /* play order, for oldest-first voice stealing */
     uint8_t        active;
     uint8_t        loop;
+    int16_t        pan;
+    uint8_t        reverb_send, duck_music, low_rate;
+    int32_t        lpf_l, lpf_r;
 } realmrun_mixer_voice;
 
 typedef struct {
@@ -61,7 +65,13 @@ typedef struct {
     int      music_vol;
     uint32_t seq;            /* monotonic play counter */
     int      paused;
+    realmrun_audio_dsp dsp;
+    int audio_mode;
 } realmrun_mixer;
+
+typedef struct {
+    int vol, loop, pan, pitch_q8, reverb_send, duck_music;
+} realmrun_mixer_play_params;
 
 /* Initialises the mixer for `device_rate` Hz output. `voice_count` <= 0 uses
  * the default; it is clamped to REALMRUN_MIXER_MAX_VOICES. All volumes start
@@ -78,6 +88,9 @@ void realmrun_mixer_set_music(realmrun_mixer *m, int vol);
  * empty / the mixer has no voices. The handle is valid until the voice ends
  * or is reused by a later play. */
 int  realmrun_mixer_play(realmrun_mixer *m, const realmrun_sound *snd, int vol, int loop);
+int  realmrun_mixer_play_ex(realmrun_mixer *m, const realmrun_sound *snd,
+                            const realmrun_mixer_play_params *params);
+void realmrun_mixer_set_audio_mode(realmrun_mixer *m, int mode);
 
 void realmrun_mixer_stop(realmrun_mixer *m, int voice);
 void realmrun_mixer_stop_all(realmrun_mixer *m);

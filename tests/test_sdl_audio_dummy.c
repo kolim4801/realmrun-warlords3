@@ -52,6 +52,15 @@ int main(void)
     snd.channels = 1;
     snd.bits = 16;
 
+    for (int mode = 0; mode <= 2; ++mode) {
+        realmrun_sdl_audio_set_audio_mode(&a, mode);
+        CHECK(a.mixer.audio_mode == mode);
+    }
+    realmrun_mixer_play_params params = {REALMRUN_VOL_UNITY, 1, 0, 256, 128, 0};
+    int vx = realmrun_sdl_audio_play_sfx_ex(&a, &snd, &params);
+    CHECK(vx >= 0 && vx < REALMRUN_MIXER_MAX_VOICES);
+    CHECK(realmrun_mixer_voice_active(&a.mixer, vx) == 1);
+
     int v = realmrun_sdl_audio_play_sfx(&a, &snd, REALMRUN_VOL_UNITY, 0);
     CHECK(v >= 0);
     CHECK(v < REALMRUN_MIXER_MAX_VOICES);
@@ -87,6 +96,10 @@ int main(void)
 
     realmrun_sdl_audio_close(&a);
     CHECK(a.dev == 0);
+    CHECK(realmrun_sdl_audio_play_sfx_ex(&a, &snd, &params) == -1);
+    CHECK(realmrun_sdl_audio_play_sfx_ex(NULL, &snd, &params) == -1);
+    realmrun_sdl_audio_set_audio_mode(&a, 0);
+    realmrun_sdl_audio_set_audio_mode(NULL, 0);
 
     /* A resolvable invalid Ogg exercises worker cleanup even without Vorbis. */
     const char *tmp = getenv("TMPDIR");

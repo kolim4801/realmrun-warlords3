@@ -234,5 +234,227 @@ int main(void)
         CHECK(realmrun_mixer_active_count(&m) == 1);  /* loops forever */
     }
 
+    /* Extended controls, classic compatibility, and pitch boundaries. */
+    {
+        int16_t samples[100]; uint8_t pcm[200]; int16_t out[240];
+        for (int i = 0; i < 100; ++i) samples[i] = 10000;
+        pack16(pcm, samples, 100);
+        realmrun_sound s = mono16(pcm, 100, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_init(&m, 44100, 2);
+        realmrun_mixer_play_params p = {256, 0, -128, 256, 255, 1};
+        CHECK(realmrun_mixer_play_ex(NULL, &s, &p) == -1);
+        CHECK(realmrun_mixer_play_ex(&m, &s, &p) == 0);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == 10000 && out[1] == 10000);
+        realmrun_mixer_stop_all(&m);
+        realmrun_mixer_set_audio_mode(&m, 999);
+        CHECK(m.audio_mode == REALMRUN_AUDIO_MODE_COUNT - 1);
+        CHECK(realmrun_mixer_play_ex(&m, &s, &p) == 0);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == 10000 && out[1] == 5000);
+        realmrun_mixer_stop_all(&m);
+        p.pan = 127;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == 5039 && out[1] == 10000);
+        realmrun_mixer_stop_all(&m);
+        p.pan = 0;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == out[1]);
+        realmrun_mixer_stop_all(&m);
+        realmrun_mixer_set_audio_mode(&m, -1);
+        CHECK(m.audio_mode == REALMRUN_AUDIO_CLASSIC);
+        p.pitch_q8 = 224;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        CHECK(m.voices[0].step == 65536);
+        realmrun_mixer_stop_all(&m);
+        p.pitch_q8 = 288;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        CHECK(m.voices[0].step == 65536);
+        realmrun_mixer_stop_all(&m);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_SUBTLE_HALL);
+        p.pitch_q8 = 224;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 114);
+        CHECK(realmrun_mixer_active_count(&m) == 1);
+        realmrun_mixer_render(&m, NULL, 0, out, 2);
+        CHECK(realmrun_mixer_active_count(&m) == 0 && out[2] == 0);
+        p.pitch_q8 = 288;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 88);
+        CHECK(realmrun_mixer_active_count(&m) == 1);
+        realmrun_mixer_render(&m, NULL, 0, out, 2);
+        CHECK(realmrun_mixer_active_count(&m) == 0 && out[2] == 0);
+        p.pitch_q8 = 0;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        CHECK(m.voices[0].step == 65536);
+        realmrun_mixer_stop_all(&m);
+        CHECK(realmrun_mixer_play_ex(&m, &s, NULL) == 0);
+        CHECK(m.voices[0].vol == 256 && m.voices[0].reverb_send == 128);
+    }
+
+    /* Switching to classic resets the pitch of active voices. */
+    {
+        uint8_t pcm[2] = {0};
+        realmrun_sound s = mono16(pcm, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_play_params p = {256, 0, 0, 288, 255, 0};
+        realmrun_mixer_set_audio_mode(NULL, 0);
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_SUBTLE_HALL);
+        CHECK(realmrun_mixer_play_ex(&m, &s, &p) == 0);
+        CHECK(m.voices[0].step != 65536);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_CLASSIC);
+        CHECK(m.voices[0].step == 65536);
+    }
+
+    /* Impulse tails, dry send, eventual idle, and stop-all reset. */
+    {
+        int16_t impulse = 30000, out[512 * 2]; uint8_t pcm[2];
+        int64_t energy[2] = {0, 0}, late[2] = {0, 0};
+        pack16(pcm, &impulse, 1);
+        realmrun_sound s = mono16(pcm, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_play_params p = {256, 0, 0, 256, 255, 0};
+        for (int mode = 1; mode <= 2; ++mode) {
+            realmrun_mixer_init(&m, 44100, 1);
+            realmrun_mixer_set_audio_mode(&m, mode);
+            realmrun_mixer_play_ex(&m, &s, &p);
+            realmrun_mixer_render(&m, NULL, 0, out, 1);
+            for (int block = 0; block < 180; ++block) {
+                realmrun_mixer_render(&m, NULL, 0, out, 512);
+                for (int i = 0; i < 1024; ++i) {
+                    int x = out[i]; if (x < 0) x = -x;
+                    energy[mode - 1] += x;
+                    if (block >= 50) late[mode - 1] += x;
+                    if (block >= 173) CHECK(x == 0);
+                }
+            }
+            CHECK(energy[mode - 1] > 0);
+            CHECK(late[mode - 1] < energy[mode - 1]);
+            realmrun_mixer_stop_all(&m);
+            CHECK(m.dsp.tail_frames == 0 && m.dsp.duck_q8 == 256);
+        }
+        CHECK(energy[1] > energy[0] && late[1] > late[0]);
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, 2);
+        p.reverb_send = 0;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        realmrun_mixer_render(&m, NULL, 0, out, 512);
+        for (int i = 0; i < 1024; ++i) CHECK(out[i] == 0);
+    }
+
+    /* Muting SFX or master silences an existing hall reverb tail immediately. */
+    {
+        int16_t impulse = 30000, out[512 * 2]; uint8_t pcm[2];
+        pack16(pcm, &impulse, 1);
+        realmrun_sound s = mono16(pcm, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_play_params p = {256, 0, 0, 256, 255, 0};
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_EAX_HALL);
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        int tail = 0;
+        for (int block = 0; block < 20 && !tail; ++block) {
+            realmrun_mixer_render(&m, NULL, 0, out, 512);
+            for (int i = 0; i < 1024; ++i) tail |= out[i] != 0;
+        }
+        CHECK(tail);
+        realmrun_mixer_set_sfx(&m, 0);
+        realmrun_mixer_render(&m, NULL, 0, out, 512);
+        for (int i = 0; i < 1024; ++i) CHECK(out[i] == 0);
+        realmrun_mixer_set_sfx(&m, 256);
+        realmrun_mixer_set_master(&m, 0);
+        realmrun_mixer_render(&m, NULL, 0, out, 512);
+        for (int i = 0; i < 1024; ++i) CHECK(out[i] == 0);
+    }
+
+    /* A muted SFX voice cannot duck music. */
+    {
+        uint8_t silence[2] = {0, 0}; int16_t music[512 * 2], out[512 * 2];
+        for (int i = 0; i < 1024; ++i) music[i] = 10000;
+        realmrun_sound s = mono16(silence, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_EAX_HALL);
+        realmrun_mixer_set_sfx(&m, 0);
+        realmrun_mixer_play_params p = {256, 1, 0, 256, 0, 1};
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, music, 512, out, 512);
+        for (int i = 0; i < 1024; ++i) CHECK(out[i] == music[i]);
+    }
+
+    /* A zero-volume ducking voice leaves music unchanged. */
+    {
+        uint8_t silence[2] = {0, 0}; int16_t music[512 * 2], out[512 * 2];
+        for (int i = 0; i < 1024; ++i) music[i] = 10000;
+        realmrun_sound s = mono16(silence, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, REALMRUN_AUDIO_EAX_HALL);
+        realmrun_mixer_set_sfx(&m, 256);
+        realmrun_mixer_set_master(&m, 256);
+        realmrun_mixer_play_params p = {0, 1, 0, 256, 0, 1};
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, music, 512, out, 512);
+        for (int i = 0; i < 1024; ++i) CHECK(out[i] == music[i]);
+    }
+
+    /* Ducking affects music only and recovers after the voice ends. */
+    {
+        uint8_t silence[2] = {0, 0}; int16_t music[512 * 2], out[512 * 2];
+        for (int i = 0; i < 1024; ++i) music[i] = 10000;
+        realmrun_sound s = mono16(silence, 1, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_init(&m, 44100, 1);
+        realmrun_mixer_set_audio_mode(&m, 1);
+        realmrun_mixer_play_params p = {256, 1, 0, 256, 0, 1};
+        realmrun_mixer_play_ex(&m, &s, &p);
+        for (int i = 0; i < 5; ++i) realmrun_mixer_render(&m, music, 512, out, 512);
+        int ducked = out[1022];
+        CHECK(ducked < 10000 && ducked > 0);
+        realmrun_mixer_stop(&m, 0);
+        realmrun_mixer_render(&m, music, 512, out, 512);
+        CHECK(out[0] >= ducked && out[1022] > ducked && out[1022] < 10000);
+        for (int i = 0; i < 40; ++i) realmrun_mixer_render(&m, music, 512, out, 512);
+        CHECK(out[1022] == 10000);
+    }
+
+    {
+        CHECK(realmrun_audio_dsp_limit16(26000) == 26000);
+        CHECK(realmrun_audio_dsp_limit16(-26000) == -26000);
+        CHECK(realmrun_audio_dsp_limit16(80000) > 26000);
+        CHECK(realmrun_audio_dsp_limit16(80000) < 32767);
+        CHECK(realmrun_audio_dsp_limit16(-80000) < -26000);
+        CHECK(realmrun_audio_dsp_limit16(-80000) > -32767);
+    }
+    /* Limiting is applied to the summed mixer signal; low-rate voices warm up. */
+    {
+        int16_t samples[2] = {20000, -20000}, out[4]; uint8_t pcm[4];
+        pack16(pcm, samples, 2);
+        realmrun_sound s = mono16(pcm, 2, 44100);
+        realmrun_mixer m;
+        realmrun_mixer_init(&m, 44100, 4);
+        realmrun_mixer_set_audio_mode(&m, 1);
+        realmrun_mixer_play_params p = {256, 0, 0, 256, 0, 0};
+        for (int i = 0; i < 4; ++i) realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 2);
+        CHECK(out[0] == realmrun_audio_dsp_limit16(80000));
+        CHECK(out[2] == realmrun_audio_dsp_limit16(-80000));
+        realmrun_mixer_stop_all(&m);
+        s.sample_rate = 16000;
+        realmrun_mixer_play_ex(&m, &s, &p);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == (20000 * 140 >> 8) && out[1] == out[0]);
+        realmrun_mixer_stop_all(&m);
+        int16_t music[2] = {10000, 10000};
+        realmrun_mixer_render(&m, music, 1, out, 1);
+        realmrun_mixer_render(&m, NULL, 0, out, 1);
+        CHECK(out[0] == 0 && out[1] == 0 && m.dsp.tail_frames == 0);
+    }
     TEST_EXIT();
 }

@@ -276,6 +276,9 @@ typedef struct realmrun_frontend_session {
      * only counts events - no audio code lives here - so the notify/poll
      * round-trip is unit-testable without SDL (tests/test_sfx_events.c). */
     uint8_t              sfx_pending[REALMRUN_SFX_COUNT];
+    uint8_t              sfx_has_pos[REALMRUN_SFX_COUNT];
+    int16_t              sfx_x[REALMRUN_SFX_COUNT];
+    int16_t              sfx_y[REALMRUN_SFX_COUNT];
 
     int      opened;                   /* 1 once _open succeeded */
     char scenario_name[64];          /* retained for save slot metadata */
@@ -286,8 +289,13 @@ typedef struct realmrun_frontend_session {
  * clears it. Both tolerate NULL sessions and out-of-range event ids. */
 void realmrun_frontend_notify_sfx(realmrun_frontend_session *fs,
                                   realmrun_sfx_event ev);
+void realmrun_frontend_notify_sfx_at(realmrun_frontend_session *fs,
+                                     realmrun_sfx_event ev, unsigned x, unsigned y);
 unsigned realmrun_frontend_poll_sfx(realmrun_frontend_session *fs,
                                     realmrun_sfx_event ev);
+unsigned realmrun_frontend_poll_sfx_at(realmrun_frontend_session *fs,
+                                       realmrun_sfx_event ev, int *out_has_pos,
+                                       int *out_x, int *out_y);
 
 /* --- city-conquest Victory view feed (W3CP F-08, "Warlords III Code Patch by
  * trixy") -----------------------------------------------------

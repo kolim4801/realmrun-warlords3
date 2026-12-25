@@ -28,6 +28,35 @@ int main(void)
     for (int ev = 0; ev < REALMRUN_SFX_COUNT; ev++)
         CHECK(fs.sfx_pending[ev] == 0);
 
+    /* Positioned events retain the latest position, clamped to int16 range. */
+    int has_pos = -1, x = -1, y = -1;
+    realmrun_frontend_notify_sfx_at(&fs, REALMRUN_SFX_COMBAT, 12u, 34u);
+    CHECK(realmrun_frontend_poll_sfx_at(&fs, REALMRUN_SFX_COMBAT,
+                                         &has_pos, &x, &y) == 1);
+    CHECK(has_pos == 1 && x == 12 && y == 34);
+    realmrun_frontend_notify_sfx_at(&fs, REALMRUN_SFX_COMBAT, 32768u, 99999u);
+    realmrun_frontend_notify_sfx(&fs, REALMRUN_SFX_COMBAT);
+    CHECK(realmrun_frontend_poll_sfx_at(&fs, REALMRUN_SFX_COMBAT,
+                                         &has_pos, &x, &y) == 2);
+    CHECK(has_pos == 1 && x == 32767 && y == 32767);
+    CHECK(fs.sfx_has_pos[REALMRUN_SFX_COMBAT] == 0 &&
+          fs.sfx_x[REALMRUN_SFX_COMBAT] == 0 && fs.sfx_y[REALMRUN_SFX_COMBAT] == 0);
+    realmrun_frontend_notify_sfx(&fs, REALMRUN_SFX_COMBAT);
+    CHECK(realmrun_frontend_poll_sfx_at(&fs, REALMRUN_SFX_COMBAT,
+                                         &has_pos, &x, &y) == 1);
+    CHECK(has_pos == 0 && x == 0 && y == 0);
+    realmrun_frontend_notify_sfx_at(NULL, REALMRUN_SFX_COMBAT, 1u, 2u);
+    realmrun_frontend_notify_sfx_at(&fs, (realmrun_sfx_event)-1, 1u, 2u);
+    realmrun_frontend_notify_sfx_at(&fs, REALMRUN_SFX_COUNT, 1u, 2u);
+    has_pos = x = y = -1;
+    CHECK(realmrun_frontend_poll_sfx_at(NULL, REALMRUN_SFX_COMBAT,
+                                         &has_pos, &x, &y) == 0);
+    CHECK(has_pos == 0 && x == 0 && y == 0);
+    CHECK(realmrun_frontend_poll_sfx_at(&fs, REALMRUN_SFX_COUNT,
+                                         NULL, NULL, NULL) == 0);
+    CHECK(realmrun_frontend_poll_sfx_at(&fs, (realmrun_sfx_event)-1,
+                                         NULL, NULL, NULL) == 0);
+
     /* notify accumulates per event; poll drains only that event. */
     for (int i = 0; i < 3; i++)
         realmrun_frontend_notify_sfx(&fs, REALMRUN_SFX_COMBAT);

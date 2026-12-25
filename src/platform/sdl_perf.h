@@ -3,6 +3,7 @@
 #define REALMRUN_SDL_PERF_H
 #include "../core/movement.h"
 #include "../core/mixer.h"
+#include "../core/frontend_session.h"
 
 typedef struct {
     realmrun_path_scratch scratch;
@@ -33,4 +34,8 @@ int sdl_sfx_preload_start(const char *const *paths, int count);
 int sdl_sfx_preload_poll_ready(void);
 int sdl_sfx_preload_take(int index, realmrun_sound *out_snd);
 void sdl_sfx_preload_shutdown(void);
+void sdl_sfx_event_params(realmrun_sfx_event ev,
+                          const realmrun_frontend_session *fs,
+                          int has_pos, int tile_x, int tile_y, uint32_t *rng_state,
+                          realmrun_mixer_play_params *out);
 #endif

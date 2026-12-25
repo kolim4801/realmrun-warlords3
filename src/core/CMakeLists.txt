@@ -23,6 +23,7 @@ add_library(realmrun_core STATIC
     controller.c
     mapper.c
     mixer.c
+    audio_dsp.c
     music.c
     movie.c
     movie_audio.c

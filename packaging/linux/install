@@ -35,6 +35,7 @@ Usage: ./install [--gog-installer setup_warlords_iii_*.exe | --original /path/to
                      /mnt/games/games/Warlords3-Frontier) that receives cover.png.
                      Default: the game data folder, if it holds a launch.sh.
   --cover-overwrite  Replace an existing, different cover.png there (default: keep it).
+  --no-launcher      Skip desktop and application menu shortcuts (keep terminal launcher).
   --display MODE     Display filter: linear | sharp | integer | crt (default) | curved | xbr.
                      Shift+F11 cycles display filters in game.
   --panels on|off    Widescreen side panels (default: on).
@@ -79,16 +80,6 @@ if [ -z "$GOG_EXE" ] && [ -z "$ORIG_DIR" ]; then
     exit 1
 fi
 
-mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR"
-
-# 1. Install realmrun native engine binaries & clean-room documentation
-printf "Installing native 64-bit realmrun v%s binaries...\n" "$RR_VERSION"
-cp -f "$PKG_DIR/bin/"* "$INSTALL_ROOT/bin/"
-chmod +x "$INSTALL_ROOT/bin/"*
-for doc in README.md LICENSE LICENSE-docs LEGAL.md THIRD-PARTY-NOTICES.txt VERSION sdl-fallback.sh; do
-    [ -f "$PKG_DIR/$doc" ] && cp -f "$PKG_DIR/$doc" "$INSTALL_ROOT/"
-done
-
 # 2. Extract or link Warlords III: Darklords Rising game data (clean data only, no Win32 binaries)
 DATA_TARGET="$INSTALL_ROOT/gamedata"
 find_rul_file() {
@@ -123,22 +114,50 @@ if [ -n "$GOG_EXE" ]; then
     fi
     printf "Extracting GOG installer via innoextract (this takes ~10-20s)...\n"
     STAGE_EXTRACT=$(mktemp -d "${TMPDIR:-/tmp}/w3-extract.XXXXXX")
-    cleanup_stage() { rm -rf "$STAGE_EXTRACT"; }
-    trap cleanup_stage EXIT INT TERM
-    "$INNOEXTRACT" -s -d "$STAGE_EXTRACT" "$GOG_EXE"
+    STAGE_DATA=""
+    BACKUP_DATA=""
+    cleanup_stage() {
+        if [ -n "$BACKUP_DATA" ] && { [ -e "$BACKUP_DATA" ] || [ -L "$BACKUP_DATA" ]; } && [ ! -e "$DATA_TARGET" ] && [ ! -L "$DATA_TARGET" ]; then
+            mv "$BACKUP_DATA" "$DATA_TARGET" || printf 'ERROR: Restore game data from %s.\n' "$BACKUP_DATA" >&2
+        fi
+        [ -z "$STAGE_DATA" ] || rm -rf "$STAGE_DATA"
+        rm -rf "$STAGE_EXTRACT"
+    }
+    trap cleanup_stage 0
+    trap 'exit 1' HUP INT TERM
+    if ! "$INNOEXTRACT" -s -d "$STAGE_EXTRACT" "$GOG_EXE"; then
+        printf 'ERROR: Failed to extract GOG installer: %s\n' "$GOG_EXE" >&2
+        exit 1
+    fi
 
-    RUL_FOUND=$(find_rul_file "$STAGE_EXTRACT")
+    RUL_FOUND=$(find "$STAGE_EXTRACT" -maxdepth 2 -type f -iname 'default.rul' 2>/dev/null | head -n 1)
     if [ -z "$RUL_FOUND" ]; then
-        printf "ERROR: Frontier.rul / Darklord.rul not found inside %s. Verify it is the Warlords III: Darklords Rising installer.\n" "$GOG_EXE" >&2
+        printf "ERROR: Default.rul not found inside %s. Verify it is the Warlords III: Darklords Rising installer.\n" "$GOG_EXE" >&2
         exit 1
     fi
     SRC_DATA_DIR=$(dirname "$RUL_FOUND")
-    rm -rf "$DATA_TARGET"
-    mkdir -p "$DATA_TARGET"
-    cp -Rf "$SRC_DATA_DIR/." "$DATA_TARGET/"
+    mkdir -p "$INSTALL_ROOT"
+    STAGE_DATA=$(mktemp -d "$INSTALL_ROOT/gamedata.new.XXXXXX")
+    if ! cp -Rf "$SRC_DATA_DIR/." "$STAGE_DATA/"; then
+        printf 'ERROR: Failed to copy extracted game data.\n' >&2
+        exit 1
+    fi
+    if [ ! -f "$STAGE_DATA/${RUL_FOUND##*/}" ]; then
+        printf 'ERROR: Default.rul missing from copied game data.\n' >&2
+        exit 1
+    fi
     # Strip Windows executables/DLLs per clean-room policy
-    find "$DATA_TARGET" -maxdepth 2 \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
-    trap - EXIT INT TERM
+    find "$STAGE_DATA" -maxdepth 2 \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
+    if [ -e "$DATA_TARGET" ] || [ -L "$DATA_TARGET" ]; then
+        BACKUP_DATA=$(mktemp -d "$INSTALL_ROOT/gamedata.old.XXXXXX")
+        rmdir "$BACKUP_DATA"
+        mv "$DATA_TARGET" "$BACKUP_DATA"
+    fi
+    mv "$STAGE_DATA" "$DATA_TARGET"
+    STAGE_DATA=""
+    [ -z "$BACKUP_DATA" ] || rm -rf "$BACKUP_DATA"
+    BACKUP_DATA=""
+    trap - 0 HUP INT TERM
     rm -rf "$STAGE_EXTRACT"
     FINAL_DATA_DIR="$DATA_TARGET"
 else
@@ -155,6 +174,14 @@ else
 fi
 
 RUL_BASENAME=${RUL_FOUND##*/}
+
+mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR"
+printf "Installing native 64-bit realmrun v%s binaries...\n" "$RR_VERSION"
+cp -f "$PKG_DIR/bin/"* "$INSTALL_ROOT/bin/"
+chmod +x "$INSTALL_ROOT/bin/"*
+for doc in README.md LICENSE LICENSE-docs LEGAL.md THIRD-PARTY-NOTICES.txt VERSION sdl-fallback.sh; do
+    [ -f "$PKG_DIR/$doc" ] && cp -f "$PKG_DIR/$doc" "$INSTALL_ROOT/"
+done
 
 # Install PixelLab campaign portraits for The Elves Return & The Huge Wars if present
 CAMP_DIR=$(find "$FINAL_DATA_DIR" -maxdepth 1 -type d -iname 'campaign' 2>/dev/null | head -n 1 || true)

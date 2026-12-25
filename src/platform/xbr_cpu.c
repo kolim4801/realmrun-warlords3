@@ -77,23 +77,15 @@ static inline uint32_t xbr_subpixel(const unsigned mask[4], const unsigned rule[
     return color[delta[first] <= delta[last] ? last : first];
 }
 
-static void line_masks(unsigned masks[9][4], int factor)
-{
-    /* Shader lanes SE, NE, NW, SW. Include the corner centre on the
-     * diagonal at 2x so a 45-degree staircase still gets smoothed. */
-    const float lower[] = {.5f, 2, -.5f, -2}, upper[] = {2, .5f, -2, -.5f};
-    const float co[] = {1.5f, .5f, -.5f, .5f};
-    const float cx[] = {1, 1, -.5f, 0}, cy[] = {2, 0, -1, .5f};
-    for (int n = 0; n < factor*factor; ++n) {
-        float x = (n%factor + .5f)/factor, y = (n/factor + .5f)/factor;
-        for (int k = 0; k < 4; ++k) {
-            float a = k == 0 || k == 3 ? y : -y;
-            masks[n][k] = (a + (k < 2 ? x : -x) >= co[k] ? DIAG : 0)
-                        | (a + lower[k]*x > cx[k] ? LEFT : 0)
-                        | (a + upper[k]*x > cy[k] ? UP : 0);
-        }
-    }
-}
+/* Shader lanes SE, NE, NW, SW; values match the original line equations. */
+static const unsigned k_masks_2[9][4] = {
+    {0, 0, 7, 0}, {0, 7, 0, 0}, {0, 0, 0, 7}, {7, 0, 0, 0}
+};
+static const unsigned k_masks_3[9][4] = {
+    {0, 0, 7, 0}, {0, 4, 2, 0}, {0, 7, 0, 0},
+    {0, 0, 4, 2}, {0, 0, 0, 0}, {4, 2, 0, 0},
+    {0, 0, 0, 7}, {2, 0, 0, 4}, {7, 0, 0, 0}
+};
 
 static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
                           int w, int h, uint8_t *dst, int factor,
@@ -155,8 +147,7 @@ static int xbr_scale_rect(const uint8_t *src, const uint8_t *pal,
         }
     }
 
-    unsigned masks[9][4];
-    line_masks(masks, factor);
+    const unsigned (*masks)[4] = factor == 2 ? k_masks_2 : k_masks_3;
     const ptrdiff_t offsets[] = {1, -pitch, -1, pitch};
     const ptrdiff_t pixels[] = {1, -w, -1, w};
     size_t stride = 4*(size_t)w*factor;

@@ -3148,6 +3148,9 @@ realmrun_err realmrun_frontend_session_load_blob(realmrun_frontend_session *fs,
     fs->pending_quest_xp = 0;
     memset(fs->pending_quest_title, 0, sizeof(fs->pending_quest_title));
     memset(fs->sfx_pending, 0, sizeof(fs->sfx_pending));
+    memset(fs->sfx_has_pos, 0, sizeof(fs->sfx_has_pos));
+    memset(fs->sfx_x, 0, sizeof(fs->sfx_x));
+    memset(fs->sfx_y, 0, sizeof(fs->sfx_y));
     memset(fs->hero_blessed_mask, 0, sizeof(fs->hero_blessed_mask));
     memset(fs->hero_item_icons, 0, sizeof(fs->hero_item_icons));
     memset(fs->side_hero_item_icons, 0, sizeof(fs->side_hero_item_icons));
@@ -4042,17 +4045,51 @@ void realmrun_frontend_notify_sfx(realmrun_frontend_session *fs,
                                   realmrun_sfx_event ev)
 {
     if (!fs || ev < 0 || ev >= REALMRUN_SFX_COUNT) return;
+    if (fs->sfx_pending[ev] == 0u) {
+        fs->sfx_has_pos[ev] = 0u;
+        fs->sfx_x[ev] = 0;
+        fs->sfx_y[ev] = 0;
+    }
     if (fs->sfx_pending[ev] < 255u)
         fs->sfx_pending[ev]++;
+}
+
+void realmrun_frontend_notify_sfx_at(realmrun_frontend_session *fs,
+                                     realmrun_sfx_event ev, unsigned x, unsigned y)
+{
+    if (!fs || ev < 0 || ev >= REALMRUN_SFX_COUNT) return;
+    if (fs->sfx_pending[ev] < 255u)
+        fs->sfx_pending[ev]++;
+    fs->sfx_has_pos[ev] = 1u;
+    fs->sfx_x[ev] = (int16_t)(x > 32767u ? 32767u : x);
+    fs->sfx_y[ev] = (int16_t)(y > 32767u ? 32767u : y);
+}
+
+unsigned realmrun_frontend_poll_sfx_at(realmrun_frontend_session *fs,
+                                       realmrun_sfx_event ev, int *out_has_pos,
+                                       int *out_x, int *out_y)
+{
+    if (out_has_pos) *out_has_pos = 0;
+    if (out_x) *out_x = 0;
+    if (out_y) *out_y = 0;
+    if (!fs || ev < 0 || ev >= REALMRUN_SFX_COUNT) return 0;
+    unsigned n = fs->sfx_pending[ev];
+    if (n > 0u && fs->sfx_has_pos[ev]) {
+        if (out_has_pos) *out_has_pos = 1;
+        if (out_x) *out_x = fs->sfx_x[ev];
+        if (out_y) *out_y = fs->sfx_y[ev];
+    }
+    fs->sfx_pending[ev] = 0u;
+    fs->sfx_has_pos[ev] = 0u;
+    fs->sfx_x[ev] = 0;
+    fs->sfx_y[ev] = 0;
+    return n;
 }
 
 unsigned realmrun_frontend_poll_sfx(realmrun_frontend_session *fs,
                                     realmrun_sfx_event ev)
 {
-    if (!fs || ev < 0 || ev >= REALMRUN_SFX_COUNT) return 0;
-    unsigned n = fs->sfx_pending[ev];
-    fs->sfx_pending[ev] = 0u;
-    return n;
+    return realmrun_frontend_poll_sfx_at(fs, ev, NULL, NULL, NULL);
 }
 
 static void queue_levelup(realmrun_frontend_session *fs, int hid, int side)
@@ -4064,7 +4101,11 @@ static void queue_levelup(realmrun_frontend_session *fs, int hid, int side)
         fs->side_levelup_pending[side] = 1u;
     if (fs->pending_levelup_hero < 0)
         fs->pending_levelup_hero = (hid >= 0) ? hid : (100 + side);
-    realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_LEVELUP);
+    if (hid >= 0 && hid < REALMRUN_FRONTEND_HERO_POOL)
+        realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_LEVELUP,
+                                        fs->hero_last_x[hid], fs->hero_last_y[hid]);
+    else
+        realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_LEVELUP);
 }
 
 int realmrun_frontend_pending_levelup_for_side(const realmrun_frontend_session *fs,
@@ -4451,7 +4492,11 @@ static int complete_side_quest_slot(realmrun_frontend_session *fs,
         fs->pending_quest_xp          = qxp;
         snprintf(fs->pending_quest_title, sizeof(fs->pending_quest_title),
                  "%s", saved_name[0] ? saved_name : "HEROIC QUEST");
-        realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_QUEST_DONE);
+        if (hid >= 0 && hid < REALMRUN_FRONTEND_HERO_POOL)
+            realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_QUEST_DONE,
+                                            fs->hero_last_x[hid], fs->hero_last_y[hid]);
+        else
+            realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_QUEST_DONE);
     }
     return 1;
 }

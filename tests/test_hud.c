@@ -2076,6 +2076,17 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
     CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.vsync == 0);
 
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
+    CHECK(hud.dialog.selected_slot == 11 && opt.audio_mode == REALMRUN_AUDIO_SUBTLE_HALL);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(res == REALMRUN_HUD_RES_OPTIONS_CHANGED && opt.audio_mode == REALMRUN_AUDIO_EAX_HALL);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_CLASSIC);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_RIGHT, &res) == REALMRUN_OK);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_SUBTLE_HALL);
+    CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_LEFT, &res) == REALMRUN_OK);
+    CHECK(opt.audio_mode == REALMRUN_AUDIO_CLASSIC);
+
     uint8_t fb[REALMRUN_HUD_FB_W * REALMRUN_HUD_FB_H];
     int tab_y = REALMRUN_HUD_DLG_MED_Y + 42;
     int tab_x = REALMRUN_HUD_DLG_MED_X + 34;
@@ -2086,7 +2097,7 @@ static void test_options_modal_and_grid_arrows(const char *dir)
     CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_OPTIONS_TAB, &res) == REALMRUN_OK);
     CHECK(res == REALMRUN_HUD_RES_REDRAW);
     CHECK(hud.dialog.options_page == 1);
-    CHECK(hud.dialog.selected_slot == REALMRUN_HUD_OPT_AUDIO_ROWS - 1);
+    CHECK(hud.dialog.selected_slot == REALMRUN_HUD_OPT_ROW_COUNT - 1);
     for (int row = 0; row < REALMRUN_HUD_OPT_ROW_COUNT - 2; row++) {
         CHECK(realmrun_hud_apply_action(&hud, &fs, REALMRUN_HUD_ACT_DOWN, &res) == REALMRUN_OK);
         CHECK(hud.dialog.selected_slot == row);
@@ -2416,6 +2427,13 @@ static void test_framed_cache_and_map_only(const realmrun_frontend_opts *opts)
     for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++)
         CHECK(b[y * 640 + x] == ((x >= 36 && x < 492 && y >= 84 && y < 440)
                                   ? a[y * 640 + x] : 77));
+    /* Nonstandard framebuffer sizes must take the full rendering path. */
+    memset(a, 77, sizeof(a)); memset(b, 77, sizeof(b));
+    hud.render_map_only = 0;
+    realmrun_hud_render(&hud, &fs, a, 639, 480, 640);
+    hud.render_map_only = 1;
+    realmrun_hud_render(&hud, &fs, b, 639, 480, 640);
+    CHECK(memcmp(a, b, sizeof(a)) == 0);
 
     /* A terrain edit must invalidate the non-strategic minimap cache. */
     {

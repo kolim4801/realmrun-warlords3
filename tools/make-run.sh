@@ -62,7 +62,8 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
   ACTUAL_SHA=$(shasum -a 256 "$WORK_DIR/payload.tar.gz" | awk '{print $1}')
 else
-  ACTUAL_SHA="$EXPECTED_SHA256"
+  printf "ERROR: sha256sum or shasum is required to verify the payload.\n" >&2
+  exit 1
 fi
 
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then

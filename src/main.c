@@ -25,7 +25,7 @@
 #include "platform/sdl_loop.h"
 #include "platform/sdl_preset.h"
 
-#define REALMRUN_VERSION "1.10.0"
+#define REALMRUN_VERSION "1.11.0"
 
 static realmrun_slot_control cli_ai_slot_ctrl(int ai_difficulty)
 {

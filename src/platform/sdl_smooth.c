@@ -46,18 +46,26 @@ void sdl_blit_cursor_pcx(game_fb *fb, const realmrun_pcx *pcx,
         src_x + 32 > (int)pcx->width || src_y + 25 > (int)pcx->height)
         return;
 
-    uint8_t lut[256];
-    uint8_t key[256];
-    memset(key, 0, sizeof(key));
-    key[11] = 1; /* Cursors.pcx uses index 11 (255,0,255) for background; index 10 (pixels[0]) is black outline */
-    for (int i = 0; i < 256; i++) {
-        uint8_t r = pcx->palette[3 * i + 0];
-        uint8_t g = pcx->palette[3 * i + 1];
-        uint8_t b = pcx->palette[3 * i + 2];
-        if ((r >= 248 && g <= 8 && b >= 248) ||
-            (r <= 20 && g >= 248 && b <= 20))
-            key[i] = 1;
-        lut[i] = sdl_nearest_rgb(fb->palette, r, g, b);
+    static struct {
+        int valid;
+        uint8_t src_pal[768], dst_pal[768], lut[256], key[256];
+    } cache;
+    if (!cache.valid || memcmp(cache.src_pal, pcx->palette, 768) != 0 ||
+        memcmp(cache.dst_pal, fb->palette, 768) != 0) {
+        memset(cache.key, 0, sizeof(cache.key));
+        cache.key[11] = 1; /* Cursors.pcx background; index 10 is black outline. */
+        for (int i = 0; i < 256; i++) {
+            uint8_t r = pcx->palette[3 * i + 0];
+            uint8_t g = pcx->palette[3 * i + 1];
+            uint8_t b = pcx->palette[3 * i + 2];
+            if ((r >= 248 && g <= 8 && b >= 248) ||
+                (r <= 20 && g >= 248 && b <= 20))
+                cache.key[i] = 1;
+            cache.lut[i] = sdl_nearest_rgb(fb->palette, r, g, b);
+        }
+        memcpy(cache.src_pal, pcx->palette, 768);
+        memcpy(cache.dst_pal, fb->palette, 768);
+        cache.valid = 1;
     }
 
     int dst_x = cx - hx;
@@ -71,8 +79,8 @@ void sdl_blit_cursor_pcx(game_fb *fb, const realmrun_pcx *pcx,
             int dx = dst_x + rx;
             if (dx < 0 || dx >= fb->w) continue;
             uint8_t idx = srow[rx];
-            if (key[idx]) continue;
-            drow[dx] = lut[idx];
+            if (cache.key[idx]) continue;
+            drow[dx] = cache.lut[idx];
         }
     }
 }
@@ -93,6 +101,7 @@ static void sdl_mark_cursor_rect(realmrun_redraw *rd, int cx, int cy, int game_w
 uint64_t sdl_hud_path_hash(const realmrun_hud_view_model *hud)
 {
     uint64_t path_hash = UINT64_C(14695981039346656037);
+    if (!hud || hud->path_start >= hud->path_len) return path_hash;
     for (int k = hud->path_start; k < hud->path_len; k++) {
         const uint16_t point[] = {hud->path_x[k], hud->path_y[k]};
         const unsigned char *bytes = (const unsigned char *)point;
@@ -334,12 +343,14 @@ int sdl_tile_flash_rect(const realmrun_frontend_session *fs, int mdx, int mdy, i
 }
 void sdl_tick_smooth(realmrun_frontend_session *fs, realmrun_hud_view_model *hud, realmrun_redraw *rd, int blocked, int mdx, int mdy, int vw, int vh, const game_fb *fb, int use_gpu_cursor, int can_cursor_only, int *cursor_only_dirty)
 {
+    if (!hud) return;
     double now = sdl_smooth_now_sec();
     int camera_changed = 0, march_changed = 0, cursor_changed = 0;
     int oldox = hud->march_interp_active ? hud->march_interp_ox : 0;
     int oldoy = hud->march_interp_active ? hud->march_interp_oy : 0;
     int mi = march.idx;
-    sdl_cursor_state prev = sdl_cursor_snapshot(hud, fs);
+    sdl_cursor_state prev;
+    long prev_sx = fs ? fs->view.scroll_x : 0, prev_sy = fs ? fs->view.scroll_y : 0;
     if (!fs || !fs->opened || !g_active_options.smooth_motion) {
         if (hud->march_interp_active || flash.active) realmrun_redraw_mark_all(rd);
         sdl_cancel_march_interp(hud);
@@ -406,7 +417,13 @@ void sdl_tick_smooth(realmrun_frontend_session *fs, realmrun_hud_view_model *hud
         double t = SDL_clamp((now-stick.start)/0.08, 0.0, 1.0); if (t >= 1) g_stick_mag_active = 0; t = 1-(1-t)*(1-t);
         g_cursor_fx = stick.x + (float)((stick.tx-stick.x)*t); g_cursor_fy = stick.y + (float)((stick.ty-stick.y)*t);
         int x = (int)g_cursor_fx, y = (int)g_cursor_fy;
-        if (x != g_cursor_x || y != g_cursor_y) { g_cursor_x = hud->cursor_x = x; g_cursor_y = hud->cursor_y = y; cursor_changed = 1; }
+        if (x != g_cursor_x || y != g_cursor_y) {
+            if (!camera_changed) {
+                prev = sdl_cursor_snapshot(hud, fs);
+                prev.sx = prev_sx; prev.sy = prev_sy;
+            }
+            g_cursor_x = hud->cursor_x = x; g_cursor_y = hud->cursor_y = y; cursor_changed = 1;
+        }
     }
     if (camera_changed) realmrun_redraw_mark_all(rd);
     else if (march_changed) {

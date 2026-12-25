@@ -7,6 +7,61 @@
 #include <stdio.h>
 #include <limits.h>
 
+void sdl_sfx_event_params(realmrun_sfx_event ev,
+                          const realmrun_frontend_session *fs,
+                          int has_pos, int tile_x, int tile_y, uint32_t *rng_state,
+                          realmrun_mixer_play_params *out)
+{
+    int pitch_base = 0, pitch_range = 0;
+    if (!out) return;
+    out->vol = REALMRUN_VOL_UNITY; out->loop = 0; out->pan = 0;
+    out->pitch_q8 = 256; out->reverb_send = 0; out->duck_music = 0;
+
+    switch (ev) {
+    case REALMRUN_SFX_MOVE_LAND: case REALMRUN_SFX_MOVE_WATER:
+        out->reverb_send = 72; pitch_base = 247; pitch_range = 19; break;
+    case REALMRUN_SFX_COMBAT_ATT_HIT: case REALMRUN_SFX_COMBAT_DEF_HIT:
+    case REALMRUN_SFX_COMBAT_ATT_DEAD: case REALMRUN_SFX_COMBAT_DEF_DEAD:
+        out->reverb_send = 148; pitch_base = 246; pitch_range = 21; break;
+    case REALMRUN_SFX_COMBAT:
+        out->reverb_send = 148; out->duck_music = 1; break;
+    case REALMRUN_SFX_CITY_CAPTURE: case REALMRUN_SFX_CITY_RAZE:
+    case REALMRUN_SFX_QUEST_DONE: case REALMRUN_SFX_LEVELUP:
+    case REALMRUN_SFX_VICTORY: case REALMRUN_SFX_DEFEAT:
+        out->reverb_send = 200; out->duck_music = 1; break;
+    case REALMRUN_SFX_RUIN_SEARCH: case REALMRUN_SFX_RUIN_OK:
+    case REALMRUN_SFX_RUIN_DIE:
+        out->reverb_send = 245; out->duck_music = 1; break;
+    case REALMRUN_SFX_SPELL_CAST: case REALMRUN_SFX_SPELL_DISPEL:
+    case REALMRUN_SFX_SPELL_BANISH: case REALMRUN_SFX_SPELL_SHATTER:
+        out->reverb_send = 245; out->duck_music = 1;
+        pitch_base = 248; pitch_range = 17; break;
+    default: break;
+    }
+    if (pitch_range && rng_state) {
+        uint32_t r = *rng_state ? *rng_state : 0x9E3779B9u;
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        *rng_state = r;
+        out->pitch_q8 = pitch_base + (int)(r % (uint32_t)pitch_range);
+    }
+    if (ev != REALMRUN_SFX_UI_CLICK && ev != REALMRUN_SFX_TURN_START &&
+        ev != REALMRUN_SFX_TURN_END && ev != REALMRUN_SFX_VICTORY &&
+        ev != REALMRUN_SFX_DEFEAT && fs && fs->opened &&
+        fs->view.tile_px > 0 && fs->view.view_w > 0 &&
+        has_pos && tile_x >= 0 && tile_y >= 0) {
+        int64_t rel_x = (int64_t)tile_x * fs->view.tile_px +
+                        fs->view.tile_px / 2 - fs->view.scroll_x;
+        int64_t rel_y = (int64_t)tile_y * fs->view.tile_px +
+                        fs->view.tile_px / 2 - fs->view.scroll_y;
+        int vw = fs->view.view_w;
+        if (rel_x >= 0 && rel_x < vw &&
+            (fs->view.view_h <= 0 || (rel_y >= 0 && rel_y < fs->view.view_h))) {
+            int pan = (int)(rel_x * 144 / vw) - 72;
+            out->pan = pan < -72 ? -72 : (pan > 72 ? 72 : pan);
+        }
+    }
+}
+
 void sdl_hover_flood_init(sdl_hover_flood_cache *c) { if (c) memset(c, 0, sizeof *c); }
 void sdl_hover_flood_free(sdl_hover_flood_cache *c) { if (c) { free(c->scratch.buf); memset(c, 0, sizeof *c); } }
 void sdl_hover_flood_invalidate(sdl_hover_flood_cache *c) { if (c) c->valid = 0; }
@@ -49,6 +104,7 @@ typedef struct {
     int32_t *worker_luma, *main_luma; size_t worker_cap, main_cap;
 } xbr_state;
 static xbr_state xs;
+static SDL_atomic_t xs_busy;
 static int xbr_worker(void *arg)
 {
     xbr_state *s=arg; SDL_LockMutex(s->mutex);
@@ -88,14 +144,21 @@ int sdl_xbr_mt_scale_indexed_rect(const uint8_t *src,const uint8_t pal[768],int 
     int64_t ey=(int64_t)ry+rh, ex=(int64_t)rx+rw;
     int y0=ry<0?0:ry, y1=ey>h?h:(ey<INT_MIN?INT_MIN:(int)ey);
     int x0=rx<0?0:rx, x1=ex>w?w:(ex<INT_MIN?INT_MIN:(int)ex);
-    if (!src || !pal || !dst || w<=0 || h<=0 || (factor!=2 && factor!=3) || rh<128 || y0>=y1 || x0>=x1 || y1-y0<128 || SDL_GetCPUCount()<2 || !xbr_init())
-        return realmrun_xbr_scale_indexed_rect(src,pal,w,h,dst,factor,rx,ry,rw,rh);
+    if (!src || !pal || !dst || w<=0 || h<=0 || (factor!=2 && factor!=3) || rh<128 || y0>=y1 || x0>=x1 || y1-y0<128 || SDL_GetCPUCount()<2 || !SDL_AtomicCAS(&xs_busy,0,1))
+        return realmrun_xbr_scale_indexed_rect_scratch(src,pal,w,h,dst,factor,rx,ry,rw,rh,NULL,0);
+    if (!xbr_init()) {
+        SDL_AtomicSet(&xs_busy,0);
+        return realmrun_xbr_scale_indexed_rect_scratch(src,pal,w,h,dst,factor,rx,ry,rw,rh,NULL,0);
+    }
     int mid=y0+(y1-y0)/2; size_t pitch=(size_t)(x1-x0)+4, rows=(size_t)(y1-mid)+4;
-    if (pitch>SIZE_MAX/rows || !xbr_reserve(&xs.worker_luma,&xs.worker_cap,pitch*rows) || !xbr_reserve(&xs.main_luma,&xs.main_cap,pitch*((size_t)(mid-y0)+4)))
-        return realmrun_xbr_scale_indexed_rect(src,pal,w,h,dst,factor,rx,ry,rw,rh);
+    if (pitch>SIZE_MAX/rows || !xbr_reserve(&xs.worker_luma,&xs.worker_cap,pitch*rows) || !xbr_reserve(&xs.main_luma,&xs.main_cap,pitch*((size_t)(mid-y0)+4))) {
+        SDL_AtomicSet(&xs_busy,0);
+        return realmrun_xbr_scale_indexed_rect_scratch(src,pal,w,h,dst,factor,rx,ry,rw,rh,NULL,0);
+    }
     SDL_LockMutex(xs.mutex); xs.src=src; xs.pal=pal; xs.dst=dst; xs.w=w; xs.h=h; xs.factor=factor; xs.rx=x0; xs.rw=x1-x0; xs.y0=mid; xs.y1=y1; xs.done=0; xs.work=1; SDL_CondSignal(xs.work_cv); SDL_UnlockMutex(xs.mutex);
     int result=realmrun_xbr_scale_indexed_rect_scratch(src,pal,w,h,dst,factor,x0,y0,x1-x0,mid-y0,xs.main_luma,xs.main_cap);
-    SDL_LockMutex(xs.mutex); while (!xs.done) SDL_CondWait(xs.done_cv,xs.mutex); result=result && xs.result; SDL_UnlockMutex(xs.mutex); return result;
+    SDL_LockMutex(xs.mutex); while (!xs.done) SDL_CondWait(xs.done_cv,xs.mutex); result=result && xs.result; SDL_UnlockMutex(xs.mutex);
+    SDL_AtomicSet(&xs_busy,0); return result;
 }
 
 static struct { SDL_Thread *thread; SDL_atomic_t done; int count; sdl_sfx_preload_entry entries[32]; } preload;
@@ -106,12 +169,15 @@ static int preload_worker(void *unused)
         sdl_sfx_preload_entry *e=&preload.entries[i]; e->err=1;
         FILE *f=fopen(e->path,"rb"); if (!f) continue;
         if (fseek(f,0,SEEK_END)!=0) { fclose(f); continue; }
-        long n=ftell(f); if (n<0 || fseek(f,0,SEEK_SET)!=0) { fclose(f); continue; }
-        uint8_t *buf=malloc((size_t)n ? (size_t)n : 1); if (!buf) { fclose(f); continue; }
+        long n=ftell(f); if (n<=0 || n>16L*1024L*1024L || fseek(f,0,SEEK_SET)!=0) { fclose(f); continue; }
+        uint8_t *buf=malloc((size_t)n); if (!buf) { fclose(f); continue; }
         size_t got=fread(buf,1,(size_t)n,f); fclose(f);
         realmrun_wav wav; realmrun_sound snd;
         if (got==(size_t)n && realmrun_wav_parse(buf,got,&wav)==REALMRUN_OK && realmrun_sound_from_wav(&wav,&snd)==REALMRUN_OK) {
-            size_t bytes=snd.frames * snd.channels * (snd.bits/8u);
+            if (!snd.channels || (snd.bits!=8 && snd.bits!=16) ||
+                snd.channels > got/(snd.bits/8u) ||
+                snd.frames > got/((size_t)snd.channels*(snd.bits/8u))) { free(buf); continue; }
+            size_t bytes=(size_t)snd.frames * snd.channels * (snd.bits/8u);
             uint8_t *pcm=malloc(bytes ? bytes : 1);
             if (pcm) { memcpy(pcm,snd.pcm,bytes); snd.pcm=pcm; e->snd=snd; e->err=0; }
         }

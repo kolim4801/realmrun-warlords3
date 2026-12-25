@@ -2,6 +2,7 @@
 #include "hud.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,6 +247,26 @@ static void hud_build_lut(const uint8_t src_pal[768],
         }
         lut[i] = (uint8_t)best;
     }
+}
+
+static const uint8_t *hud_get_strat_lut(const realmrun_frontend_session *fs,
+                                        uint64_t *out_gen)
+{
+    static struct {
+        int valid;
+        uint64_t gen;
+        uint8_t src_pal[768], dst_pal[768], lut[256];
+    } cache;
+    if (!cache.valid || memcmp(cache.src_pal, fs->strat.palette, 768) != 0 ||
+        memcmp(cache.dst_pal, fs->palette, 768) != 0) {
+        hud_build_lut(fs->strat.palette, fs->palette, cache.lut);
+        memcpy(cache.src_pal, fs->strat.palette, 768);
+        memcpy(cache.dst_pal, fs->palette, 768);
+        cache.valid = 1;
+        cache.gen++;
+    }
+    if (out_gen) *out_gen = cache.gen;
+    return cache.lut;
 }
 
 static void hud_build_key(const uint8_t src_pal[768],
@@ -1890,6 +1911,7 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                     case 8: opt->w3cp_tweaks ^= 1; break;
                     case 9: opt->smooth_motion ^= 1; break;
                     case 10: opt->vsync ^= 1; break;
+                    case 11: opt->audio_mode = (opt->audio_mode + d + REALMRUN_AUDIO_MODE_COUNT) % REALMRUN_AUDIO_MODE_COUNT; break;
                     default: break;
                     }
                 } else {
@@ -2904,7 +2926,8 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                 realmrun_diplo_record_razing(&fs->session.diplomacy,
                                              side, prev_owner, 1);
             }
-            realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_CITY_CAPTURE);
+            if (prev_c) realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_CITY_CAPTURE, prev_c->x, prev_c->y);
+            else realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_CITY_CAPTURE);
             memset(&hud->dialog, 0, sizeof(hud->dialog));
             hud->dialog.kind = REALMRUN_HUD_MODAL_NONE;
             hud_mark_rect(hud, 0, 0, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H);
@@ -3213,7 +3236,7 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                     uint8_t granted_icon = 10u;
                     int was_dropped = 0;
                     memset(&granted_item, 0, sizeof(granted_item));
-                    realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_RUIN_SEARCH);
+                    realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_RUIN_SEARCH, rx, ry);
 
                     if (cur >= 1 && cur < REALMRUN_GAME_MAX_SIDES) {
                         long sxp = realmrun_hero_xp_for_event(
@@ -3440,7 +3463,7 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
             }
             realmrun_ruin_search_mark(&fs->ruin_search, ridx);
             realmrun_frontend_mark_ruin_seen_searched(fs, cur, ridx);
-            realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_RUIN_SEARCH);
+            realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_RUIN_SEARCH, rx, ry);
             hud->dialog.kind = REALMRUN_HUD_MODAL_RUIN_RESULT;
             hud->dialog.selected_button = 0;
             hud_mark_rect(hud, 0, 0, REALMRUN_HUD_FB_W, REALMRUN_HUD_FB_H);
@@ -3584,7 +3607,7 @@ realmrun_err realmrun_hud_apply_action(realmrun_hud_view_model *hud,
                     realmrun_err cerr = realmrun_frontend_cast_hero_spell(fs, cur, (size_t)hud->spell_target_idx, (unsigned)hud->spell_target_tx, (unsigned)hud->spell_target_ty, &cres);
                     if (cerr == REALMRUN_OK) {
                         realmrun_frontend_sync_visible_ruins(fs, cur);
-                        realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_SPELL_CAST);
+                        realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_SPELL_CAST, (unsigned)hud->spell_target_tx, (unsigned)hud->spell_target_ty);
                         snprintf(hud->spell_cast_notice, sizeof(hud->spell_cast_notice),
                                  "SPELL CAST! (-%d MANA)", cres.mana_spent);
                         hud_clear_spell_target(hud);
@@ -5020,11 +5043,9 @@ static void hud_render_reports_minimap(const realmrun_hud_view_model *hud,
 
     const realmrun_map *map = fs->scene.map;
     if (map && map->width > 0 && map->height > 0) {
-        uint8_t strat_lut[256];
         int use_strat = (fs->have_strat && fs->strat.pixels &&
                          fs->strat.width > 0 && fs->strat.height > 0);
-        if (use_strat)
-            hud_build_lut(fs->strat.palette, fs->palette, strat_lut);
+        const uint8_t *strat_lut = use_strat ? hud_get_strat_lut(fs, NULL) : NULL;
         for (int py = 0; py < mh; py++) {
             unsigned ty = (unsigned)((py * (int)map->height) / mh);
             for (int px = 0; px < mw; px++) {
@@ -5630,11 +5651,11 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
     static const char *const k_tabs[REALMRUN_HUD_OPT_PAGE_COUNT] = {
         "1. Audio & Gameplay", "2. Display & Controls"
     };
-    static const char *const k_labels[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_ROW_COUNT] = {
+    static const char *const k_labels[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_MAX_ROWS] = {
         {
             "Master Volume", "SFX Volume", "Music Volume", "Game Speed",
             "AI Turn Speed", "Combat Display", "Auto-Save",
-            "W3CP Core Bug Fixes", "W3CP Balance Tweaks", "Smooth Motion", "VSync"
+            "W3CP Core Bug Fixes", "W3CP Balance Tweaks", "Smooth Motion", "VSync", "Audio Acoustics"
         }, {
             "Display Scaling", "CRT Scanlines", "Tactical Tile Grid",
             "Move Path Arrows", "Edge Map Scroll", "Mute When Unfocused",
@@ -5659,19 +5680,20 @@ static void hud_render_options_modal(const realmrun_hud_view_model *hud,
                          REALMRUN_TEXT_UI_SM, REALMRUN_TEXT_ALIGN_CENTER);
     }
 
-    const char *const values[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_ROW_COUNT] = {
+    const char *const values[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_MAX_ROWS] = {
         {
             [3] = k_speeds[hud_clamp_i(opt->game_speed, 0, REALMRUN_SPEED_COUNT - 1)],
             [4] = k_ai[hud_clamp_i(opt->ai_speed, 0, REALMRUN_AI_SPEED_COUNT - 1)],
             [5] = k_combats[hud_clamp_i(opt->combat_mode, 0, REALMRUN_COMBAT_MODE_COUNT - 1)],
-            [6] = k_autos[hud_clamp_i(opt->autosave, 0, REALMRUN_AUTOSAVE_COUNT - 1)]
+            [6] = k_autos[hud_clamp_i(opt->autosave, 0, REALMRUN_AUTOSAVE_COUNT - 1)],
+            [11] = realmrun_audio_mode_name(opt->audio_mode)
         }, {
             [0] = k_scales[hud_clamp_i(opt->scale_mode, 0, REALMRUN_SCALE_COUNT - 1)],
             [8] = k_rulesets[hud_clamp_i(opt->ruleset_profile, 0, REALMRUN_RULESET_COUNT - 1)],
             [9] = realmrun_display_mode_name(opt->display_mode)
         }
     };
-    const int toggles[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_ROW_COUNT] = {
+    const int toggles[REALMRUN_HUD_OPT_PAGE_COUNT][REALMRUN_HUD_OPT_MAX_ROWS] = {
         { [7] = opt->w3cp_core, [8] = opt->w3cp_tweaks,
           [9] = opt->smooth_motion, [10] = opt->vsync },
         { 0, opt->crt_scanlines, opt->show_grid, opt->show_arrows, opt->edge_scroll,
@@ -7865,22 +7887,10 @@ static void hud_render_framed_chrome(const realmrun_hud_view_model *hud,
                     }
                 }
             }
-            static struct {
-                int valid;
-                uint64_t gen;
-                uint8_t src_pal[768], dst_pal[768], lut[256];
-            } strat_cache;
             int use_strat = (fs->have_strat && fs->strat.pixels &&
                              fs->strat.width > 0 && fs->strat.height > 0);
-            if (use_strat && (!strat_cache.valid ||
-                memcmp(strat_cache.src_pal, fs->strat.palette, 768) != 0 ||
-                memcmp(strat_cache.dst_pal, fs->palette, 768) != 0)) {
-                hud_build_lut(fs->strat.palette, fs->palette, strat_cache.lut);
-                memcpy(strat_cache.src_pal, fs->strat.palette, 768);
-                memcpy(strat_cache.dst_pal, fs->palette, 768);
-                strat_cache.valid = 1;
-                strat_cache.gen++;
-            }
+            uint64_t lut_gen = 0;
+            const uint8_t *strat_lut = use_strat ? hud_get_strat_lut(fs, &lut_gen) : NULL;
             static uint8_t s_mm_cache[REALMRUN_HUD_MINIMAP_W * REALMRUN_HUD_MINIMAP_H];
             static struct mm_key {
                 const void *strat;
@@ -7894,7 +7904,7 @@ static void hud_render_framed_chrome(const realmrun_hud_view_model *hud,
             struct mm_key key = {0};
             key.strat = fs->strat.pixels; key.fog_bits = g->fog.bits;
             key.fog_id = g->fog.id; key.fog_gen = g->fog.gen;
-            key.lut_gen = strat_cache.gen; key.map_w = map->width; key.map_h = map->height;
+            key.lut_gen = lut_gen; key.map_w = map->width; key.map_h = map->height;
             key.strat_w = fs->strat.width; key.strat_h = fs->strat.height;
             key.hidden = fs->hidden_map; key.viewer = mm_viewer; key.side_count = g->side_count;
             key.dark = hud->dark_idx; key.bg = hud->bg;
@@ -7903,19 +7913,26 @@ static void hud_render_framed_chrome(const realmrun_hud_view_model *hud,
             if (!use_strat || !mm_valid || memcmp(&key, &previous, sizeof(key)) != 0) {
             for (int my = 0; my < REALMRUN_HUD_MINIMAP_H; my++) {
                 unsigned ty = (unsigned)((my * (int)map->height) / REALMRUN_HUD_MINIMAP_H);
+                unsigned prev_tx = UINT_MAX;
+                int prev_exp = 0;
                 for (int mx = 0; mx < REALMRUN_HUD_MINIMAP_W; mx++) {
                     unsigned tx = (unsigned)((mx * (int)map->width) / REALMRUN_HUD_MINIMAP_W);
-                    if (fs->hidden_map && mm_viewer >= 1 && mm_viewer < g->side_count &&
-                        !realmrun_fog_explored(&g->fog, mm_viewer, tx, ty)) {
-                        mm[my * REALMRUN_HUD_MINIMAP_W + mx] = hud->dark_idx;
-                        continue;
+                    if (fs->hidden_map && mm_viewer >= 1 && mm_viewer < g->side_count) {
+                        if (tx != prev_tx) {
+                            prev_exp = realmrun_fog_explored(&g->fog, mm_viewer, tx, ty);
+                            prev_tx = tx;
+                        }
+                        if (!prev_exp) {
+                            mm[my * REALMRUN_HUD_MINIMAP_W + mx] = hud->dark_idx;
+                            continue;
+                        }
                     }
                     uint8_t tcol = hud->bg;
                     if (use_strat) {
                         int sx = (mx * (int)fs->strat.width) / REALMRUN_HUD_MINIMAP_W;
                         int sy = (my * (int)fs->strat.height) / REALMRUN_HUD_MINIMAP_H;
                         uint8_t raw = fs->strat.pixels[(size_t)sy * (size_t)fs->strat.width + (size_t)sx];
-                        tcol = strat_cache.lut[raw];
+                        tcol = strat_lut[raw];
                     } else {
                         const uint8_t *cell = realmrun_map_cell(map, tx, ty);
                         if (cell) {
@@ -8527,16 +8544,24 @@ void realmrun_hud_render(const realmrun_hud_view_model *hud,
     target.h = fb_h;
     target.pitch = pitch > 0 ? pitch : fb_w;
     int map_only = hud->render_map_only && hud->mainscr_art &&
+        fb_w == REALMRUN_HUD_FB_W && fb_h == REALMRUN_HUD_FB_H &&
         hud->dialog.kind == REALMRUN_HUD_MODAL_NONE &&
         !(fs && fs->opened && realmrun_frontend_session_banner_up(fs)) &&
         !(hud->hover_visible && hud->hover_tooltip[0] && hud_options_const(hud)->hover_tooltips);
-    uint8_t *saved = NULL;
+    static uint8_t s_snap_top[REALMRUN_HUD_FB_W * 84];
+    static uint8_t s_snap_bot[REALMRUN_HUD_FB_W * 40];
+    static uint8_t s_snap_left[36 * 356];
+    static uint8_t s_snap_right[148 * 356];
     if (map_only) {
-        if ((size_t)fb_w > SIZE_MAX / (size_t)fb_h) return;
-        saved = malloc((size_t)fb_w * (size_t)fb_h);
-        if (!saved) return;
-        for (int y = 0; y < fb_h; y++)
-            memcpy(saved + (size_t)y * fb_w, fb + (size_t)y * target.pitch, (size_t)fb_w);
+        for (int y = 0; y < 84; y++)
+            memcpy(s_snap_top + (size_t)y * fb_w, fb + (size_t)y * target.pitch, (size_t)fb_w);
+        for (int y = 0; y < 40; y++)
+            memcpy(s_snap_bot + (size_t)y * fb_w, fb + (size_t)(y + 440) * target.pitch, (size_t)fb_w);
+        for (int y = 0; y < 356; y++) {
+            const uint8_t *src = fb + (size_t)(y + 84) * target.pitch;
+            memcpy(s_snap_left + (size_t)y * 36, src, 36);
+            memcpy(s_snap_right + (size_t)y * 148, src + 492, 148);
+        }
     }
 
     if (fs && fs->opened && hud_options_const(hud)->show_grid &&
@@ -8607,19 +8632,16 @@ void realmrun_hud_render(const realmrun_hud_view_model *hud,
         hud_options_const(hud)->hover_tooltips)
         hud_render_hover_tooltip(hud, &target);
     hud_render_cursor(hud, &target);
-    if (saved) {
-        int x0 = fb_w < 36 ? fb_w : 36;
-        int x1 = fb_w < 492 ? fb_w : 492;
-        for (int y = 0; y < fb_h; y++) {
-            uint8_t *dst = fb + (size_t)y * target.pitch;
-            const uint8_t *src = saved + (size_t)y * fb_w;
-            if (y < 84 || y >= 440) memcpy(dst, src, (size_t)fb_w);
-            else {
-                memcpy(dst, src, (size_t)x0);
-                memcpy(dst + x1, src + x1, (size_t)(fb_w - x1));
-            }
+    if (map_only) {
+        for (int y = 0; y < 84; y++)
+            memcpy(fb + (size_t)y * target.pitch, s_snap_top + (size_t)y * fb_w, (size_t)fb_w);
+        for (int y = 0; y < 40; y++)
+            memcpy(fb + (size_t)(y + 440) * target.pitch, s_snap_bot + (size_t)y * fb_w, (size_t)fb_w);
+        for (int y = 0; y < 356; y++) {
+            uint8_t *dst = fb + (size_t)(y + 84) * target.pitch;
+            memcpy(dst, s_snap_left + (size_t)y * 36, 36);
+            memcpy(dst + 492, s_snap_right + (size_t)y * 148, 148);
         }
-        free(saved);
     }
 }
 

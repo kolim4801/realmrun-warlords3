@@ -347,6 +347,24 @@ int realmrun_sdl_audio_play_sfx(realmrun_sdl_audio *a, const realmrun_sound *snd
     return v;
 }
 
+int realmrun_sdl_audio_play_sfx_ex(realmrun_sdl_audio *a, const realmrun_sound *snd,
+                                    const realmrun_mixer_play_params *params)
+{
+    if (!a || !a->dev) return -1;
+    SDL_LockAudioDevice(a->dev);
+    int v = realmrun_mixer_play_ex(&a->mixer, snd, params);
+    SDL_UnlockAudioDevice(a->dev);
+    return v;
+}
+
+void realmrun_sdl_audio_set_audio_mode(realmrun_sdl_audio *a, int mode)
+{
+    if (!a || !a->dev) return;
+    SDL_LockAudioDevice(a->dev);
+    realmrun_mixer_set_audio_mode(&a->mixer, mode);
+    SDL_UnlockAudioDevice(a->dev);
+}
+
 /* Called with load_mu held. An open already in flight is discarded by gen. */
 static void invalidate_music_load(realmrun_sdl_audio *a)
 {

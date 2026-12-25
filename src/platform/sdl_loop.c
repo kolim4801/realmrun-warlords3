@@ -1539,7 +1539,7 @@ static int sdl_draw_setup_panels_ex(SDL_Renderer *ren, int out_w, int out_h, con
                 if (curved_mesh || !present_panels) return -1;
                 continue;
             }
-            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.10.0");
+            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.11.0");
             panel->tex_dirty = 1;
             if (out_dirty_mask) *out_dirty_mask |= (1 << i);
             g_setup_panel_ready[i] = 1;
@@ -1893,6 +1893,7 @@ static void sdl_sync_live_options(realmrun_sdl_loop_opts *opts,
         opts->game_options = g_active_options;
         opts->have_game_options = 1;
         if (opts->audio) {
+            realmrun_sdl_audio_set_audio_mode(opts->audio, g_active_options.audio_mode);
             realmrun_sdl_audio_set_volumes(
                 opts->audio,
                 (g_active_options.master_vol * 256 + 50) / 100,
@@ -4422,7 +4423,7 @@ static void sdl_show_campaign_story_screen(sdl_surface *s,
         }
 
         SDL_Event ev;
-        if (!SDL_WaitEventTimeout(&ev, 50))
+        if (!SDL_WaitEventTimeout(&ev, sdl_has_open_controller() ? 16 : 250))
             continue;
         do {
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
@@ -5935,7 +5936,8 @@ typedef struct {
 static const char *const k_mm_opt_tabs[] = {
     "1. Audio & Gameplay", "2. Display & Controls"
 };
-static const int k_mm_opt_rows[] = {11, 12};
+static const int k_mm_opt_rows[] = {12, 12};
+static const char *const k_mm_opt_audio[] = {"Classic", "Subtle Hall", "EAX Stone Hall"};
 static const char *const k_mm_opt_speed[] = {"Slow", "Normal", "Fast", "Instant"};
 static const char *const k_mm_opt_ai[] = {"1x", "2x", "4x", "Instant"};
 static const char *const k_mm_opt_combat[] = {"Full Arena", "Fast", "Summary"};
@@ -5955,7 +5957,8 @@ static const sdl_mm_option k_mm_options[2][12] = {
         {"W3CP Core Fixes", &g_active_options.w3cp_core, 2, NULL},
         {"W3CP Balance Tweaks", &g_active_options.w3cp_tweaks, 2, NULL},
         {"Smooth Motion", &g_active_options.smooth_motion, 2, NULL},
-        {"VSync", &g_active_options.vsync, 2, NULL}
+        {"VSync", &g_active_options.vsync, 2, NULL},
+        {"Audio Acoustics", &g_active_options.audio_mode, REALMRUN_AUDIO_MODE_COUNT, k_mm_opt_audio}
     }, {
         {"Display Scaling", &g_active_options.scale_mode, REALMRUN_SCALE_COUNT, k_mm_opt_scale},
         {"Display Filter", &g_active_options.display_mode, REALMRUN_DISPLAY_COUNT, NULL},
@@ -8588,7 +8591,9 @@ static void sdl_sfx_bank_free(realmrun_sdl_audio *a)
 /* First trigger loads (or permanently gives up on) the event's sound; every
  * trigger plays at most one voice, so an AI storm queuing many combats in one
  * frame still costs a single voice. */
-static void sdl_sfx_trigger(realmrun_sdl_audio *a, realmrun_sfx_event ev)
+static uint32_t g_sfx_rng = 0x9E3779B9u;
+static void sdl_sfx_trigger_at(realmrun_sdl_audio *a, realmrun_sfx_event ev,
+                               const realmrun_frontend_session *fs, int has_pos, int tx, int ty)
 {
     if (!a || !a->vfs || (int)ev < 0 || ev >= REALMRUN_SFX_COUNT) return;
     sdl_sfx_slot *s = &g_sfx_bank[ev];
@@ -8613,8 +8618,16 @@ static void sdl_sfx_trigger(realmrun_sdl_audio *a, realmrun_sfx_event ev)
             free(buf);
         }
     }
-    if (s->state == 1u)
-        (void)realmrun_sdl_audio_play_sfx(a, &s->snd, REALMRUN_VOL_UNITY, 0);
+    if (s->state == 1u) {
+        realmrun_mixer_play_params p;
+        sdl_sfx_event_params(ev, fs, has_pos, tx, ty, &g_sfx_rng, &p);
+        (void)realmrun_sdl_audio_play_sfx_ex(a, &s->snd, &p);
+    }
+}
+
+static void sdl_sfx_trigger(realmrun_sdl_audio *a, realmrun_sfx_event ev)
+{
+    sdl_sfx_trigger_at(a, ev, NULL, 0, 0, 0);
 }
 
 /* Drains the session's pending SFX events once per frame (P0-WIRE-SFX). */
@@ -8622,8 +8635,9 @@ static void sdl_sfx_pump(realmrun_sdl_loop_opts *opts)
 {
     if (!opts || !opts->audio || !opts->session || !opts->session->opened) return;
     for (int ev = 0; ev < REALMRUN_SFX_COUNT; ev++) {
-        if (realmrun_frontend_poll_sfx(opts->session, (realmrun_sfx_event)ev) > 0)
-            sdl_sfx_trigger(opts->audio, (realmrun_sfx_event)ev);
+        int has_pos = 0, tx = 0, ty = 0;
+        if (realmrun_frontend_poll_sfx_at(opts->session, (realmrun_sfx_event)ev, &has_pos, &tx, &ty) > 0)
+            sdl_sfx_trigger_at(opts->audio, (realmrun_sfx_event)ev, opts->session, has_pos, tx, ty);
     }
 }
 
@@ -8674,8 +8688,7 @@ static void sdl_check_city_capture_at(realmrun_frontend_session *fs,
                     if (realmrun_game_capture_city_disposition(
                             g, ci, cur_side, REALMRUN_CAPTURE_OCCUPY,
                             NULL) == REALMRUN_OK)
-                        realmrun_frontend_notify_sfx(fs,
-                                                      REALMRUN_SFX_CITY_CAPTURE);
+                        realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_CITY_CAPTURE, c->x, c->y);
                     if (((fs->ai_mask >> (unsigned)cur_side) & 1u) != 0 &&
                         g->cities.cities[ci].selected < 0 &&
                         g->cities.cities[ci].prod_count > 0) {
@@ -9456,11 +9469,13 @@ static int sdl_show_combat_screen_ex(sdl_surface *surf,
                 else if (ce->loser_side == 1 && ce->loser_unit < 8)
                     def_hp[ce->loser_unit] = (int)ce->hits_left;
                 if (g_loop_audio && ce->loser_side == 1)
-                    sdl_sfx_trigger(g_loop_audio, ce->hits_left == 0
-                                    ? REALMRUN_SFX_COMBAT_DEF_DEAD : REALMRUN_SFX_COMBAT_DEF_HIT);
+                    sdl_sfx_trigger_at(g_loop_audio, ce->hits_left == 0
+                                       ? REALMRUN_SFX_COMBAT_DEF_DEAD : REALMRUN_SFX_COMBAT_DEF_HIT,
+                                       fs, 1, (int)def_pre->x, (int)def_pre->y);
                 else if (g_loop_audio && ce->loser_side == 0)
-                    sdl_sfx_trigger(g_loop_audio, ce->hits_left == 0
-                                    ? REALMRUN_SFX_COMBAT_ATT_DEAD : REALMRUN_SFX_COMBAT_ATT_HIT);
+                    sdl_sfx_trigger_at(g_loop_audio, ce->hits_left == 0
+                                       ? REALMRUN_SFX_COMBAT_ATT_DEAD : REALMRUN_SFX_COMBAT_ATT_HIT,
+                                       fs, 1, (int)atk_pre->x, (int)atk_pre->y);
             }
 
             /* 1. Render tactical map + HUD backdrop */
@@ -10773,7 +10788,7 @@ static void sdl_ai_on_attack(void *ctx, int attacker, int defender,
                                           g->rules, g->codepatch,
                                           &rng_copy, NULL, 0, &clog, &cres);
         ev_count = (int)clog.count;
-        realmrun_frontend_notify_sfx(c->fs, REALMRUN_SFX_COMBAT);
+        realmrun_frontend_notify_sfx_at(c->fs, REALMRUN_SFX_COMBAT, bx, by);
     }
 
     sdl_post_combat_hero_rewards(c->fs, &atk_pre, &def_pre, c->atk_idx,
@@ -12146,7 +12161,7 @@ static int sdl_step_selected_stack_ex(sdl_surface *surf,
                                          def_now->x, def_now->y,
                                          realmrun_game_stack_sight(&fs->session.game, def_now));
         }
-        realmrun_frontend_notify_sfx(fs, REALMRUN_SFX_COMBAT);
+        realmrun_frontend_notify_sfx_at(fs, REALMRUN_SFX_COMBAT, def_x, def_y);
         int attacker_won = (atk_res.outcome == REALMRUN_COMBAT_ATTACKER_WINS);
         sdl_post_combat_hero_rewards(fs, &atk_pre, &def_pre, idx,
                                      cur_side, def_pre.side,
@@ -16447,7 +16462,7 @@ static void sdl_handle_session_click(sdl_surface *surf,
             } else if (gx >= ox + 24 && gx < ox + REALMRUN_HUD_DLG_MED_W - 24 &&
                        gy >= row_y && gy < row_y + rows * REALMRUN_HUD_OPT_ROW_H) {
                 int r = (gy - row_y) / REALMRUN_HUD_OPT_ROW_H;
-                if (r >= 0 && r < REALMRUN_HUD_OPT_ROW_COUNT) {
+                if (r >= 0 && r < rows) {
                     hud->dialog.selected_slot = r;
                     if (hud->dialog.options_page == 0 && r < 3 && gx >= ox + 240 && gx <= ox + 400) {
                         realmrun_options *opt = &g_active_options;
@@ -18097,6 +18112,8 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
     /* Shared surface handle for the pre-session phases (movie / setup). */
     sdl_surface surf = { win, ren, tex, fb, scratch, 0u, 0u, 0, 0u };
     g_loop_audio = opts->audio; /* borrowed: between-episode cutscene audio */
+    if (opts->audio)
+        realmrun_sdl_audio_set_audio_mode(opts->audio, g_active_options.audio_mode);
     (void)realmrun_ttf_atlas_init(&g_ttf_atlas, opts->setup_data_dir);
 
     /* Smacker movie phase (T-M2-05): plays before everything else; a quit

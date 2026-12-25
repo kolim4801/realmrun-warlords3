@@ -86,6 +86,9 @@ int realmrun_sdl_audio_take_async_failure(realmrun_sdl_audio *a, int *out_track)
 /* Thread-safe (locks the device) sfx trigger; returns the mixer voice handle
  * or -1. `snd` and its PCM must outlive playback. */
 int  realmrun_sdl_audio_play_sfx(realmrun_sdl_audio *a, const realmrun_sound *snd, int vol, int loop);
+int  realmrun_sdl_audio_play_sfx_ex(realmrun_sdl_audio *a, const realmrun_sound *snd,
+                                    const realmrun_mixer_play_params *params);
+void realmrun_sdl_audio_set_audio_mode(realmrun_sdl_audio *a, int mode);
 
 realmrun_err realmrun_sdl_audio_play_music(realmrun_sdl_audio *a, int track, int loop);
 /* Music loading controls and pump are called from the main thread. Call

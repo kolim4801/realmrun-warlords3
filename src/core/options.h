@@ -63,10 +63,18 @@ typedef enum {
     REALMRUN_RULESET_COUNT = 2
 } realmrun_ruleset_profile;
 
+typedef enum {
+    REALMRUN_AUDIO_CLASSIC = 0,     /* Dry 1998 mixer */
+    REALMRUN_AUDIO_SUBTLE_HALL = 1, /* Subtle hall reverb + pan + humanize + limiter + warmth */
+    REALMRUN_AUDIO_EAX_HALL = 2,    /* Richer EAX stone-hall reverb + spatial + limiter + warmth */
+    REALMRUN_AUDIO_MODE_COUNT = 3
+} realmrun_audio_mode;
+
 typedef struct {
     int master_vol;  /* 0..100 */
     int sfx_vol;     /* 0..100 */
     int music_vol;   /* 0..100 */
+    int audio_mode;
     int game_speed;  /* realmrun_game_speed 0..3 */
     int combat_mode; /* realmrun_combat_mode 0..2 */
     int autosave;    /* realmrun_autosave_mode 0..2 */
@@ -115,5 +123,6 @@ int realmrun_options_display_nearest(const realmrun_options *o);
 int realmrun_options_display_xbr(const realmrun_options *o);
 int realmrun_options_display_curved(const realmrun_options *o);
 const char *realmrun_display_mode_name(int mode);
+const char *realmrun_audio_mode_name(int mode);
 
 #endif /* REALMRUN_OPTIONS_H */
