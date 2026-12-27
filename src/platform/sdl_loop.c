@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "sdl_loop.h"
+#include "sdl_input.h"
 #include "sdl_smooth.h"
 #include "sdl_perf.h"
 #include "sdl_async_save.h"
@@ -18,9 +19,11 @@
 #include <time.h>
 
 #include "../core/combat.h"
+#include "../core/controller.h"
 #include "../core/diplo_game.h" /* diplo attack bookkeeping (AI battle observer) */
 #include "../core/editor.h"     /* clean-room built-in scenario/map editor (Phase 5) */
 #include "../core/fog.h"
+#include "../core/mapper.h"
 #include "../core/movement.h"
 #include "../core/net_mp.h"
 #include "../core/options.h"
@@ -1539,7 +1542,7 @@ static int sdl_draw_setup_panels_ex(SDL_Renderer *ren, int out_w, int out_h, con
                 if (curved_mesh || !present_panels) return -1;
                 continue;
             }
-            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.11.0");
+            rr_sidepanel_draw_setup(panel->pixels, pw, ph, i, display_name, "v1.11.1");
             panel->tex_dirty = 1;
             if (out_dirty_mask) *out_dirty_mask |= (1 << i);
             g_setup_panel_ready[i] = 1;
@@ -1921,17 +1924,27 @@ static void sdl_sync_live_options(realmrun_sdl_loop_opts *opts,
         sdl_save_options_if_changed();
 }
 
+static const char *sdl_vfs_base(const realmrun_sdl_loop_opts *opts)
+{
+    return (opts && opts->setup_data_dir && *opts->setup_data_dir) ? opts->setup_data_dir : (opts ? opts->setup_overlay_dir : NULL);
+}
+
+static const char *sdl_vfs_ovl(const realmrun_sdl_loop_opts *opts)
+{
+    return (opts && opts->setup_data_dir && *opts->setup_data_dir) ? opts->setup_overlay_dir : NULL;
+}
+
 static const char *sdl_setup_rules_name(const realmrun_sdl_loop_opts *opts,
                                         const realmrun_vfs *vfs)
 {
     if (opts->setup_rules_name && *opts->setup_rules_name)
         return opts->setup_rules_name;
-    if (!opts->setup_data_dir || !*opts->setup_data_dir)
+    if (!sdl_vfs_base(opts) || !*sdl_vfs_base(opts))
         return NULL;
     if (g_active_options.ruleset_profile == REALMRUN_RULESET_FRONTIER) {
         realmrun_vfs *owned = NULL;
         if (!vfs &&
-            realmrun_vfs_open(&owned, opts->setup_data_dir, NULL, NULL) == REALMRUN_OK)
+            realmrun_vfs_open(&owned, sdl_vfs_base(opts), sdl_vfs_ovl(opts), NULL) == REALMRUN_OK)
             vfs = owned;
         char path[4096];
         int found = vfs &&
@@ -2243,13 +2256,6 @@ static void sdl_touch_to_game(SDL_Window *win, SDL_Renderer *ren,
     }
 }
 
-#define SDL_MAX_OPEN_PADS 8
-static SDL_GameController *g_open_pads[SDL_MAX_OPEN_PADS];
-static SDL_Joystick       *g_open_joys[SDL_MAX_OPEN_PADS];
-static SDL_JoystickID      g_open_pad_ids[SDL_MAX_OPEN_PADS];
-enum { PAD_BACK_UP, PAD_BACK_PENDING, PAD_BACK_USED };
-static uint8_t g_pad_back_state[SDL_MAX_OPEN_PADS];
-
 static int sdl_display_shortcut(SDL_Event *ev)
 {
     if (ev->type == SDL_KEYDOWN && (ev->key.keysym.mod & KMOD_SHIFT)) {
@@ -2266,13 +2272,10 @@ static int sdl_display_shortcut(SDL_Event *ev)
     if (ev->type != SDL_CONTROLLERBUTTONDOWN && ev->type != SDL_CONTROLLERBUTTONUP)
         return 0;
 
-    int slot = 0;
-    while (slot < SDL_MAX_OPEN_PADS &&
-           (!g_open_pads[slot] || g_open_pad_ids[slot] != ev->cbutton.which))
-        slot++;
-    if (slot == SDL_MAX_OPEN_PADS)
+    int slot = realmrun_sdl_input_pad_slot(ev->cbutton.which);
+    if (slot < 0)
         return 0;
-    uint8_t *back = &g_pad_back_state[slot];
+    uint8_t *back = realmrun_sdl_input_pad_back_state(slot);
     Uint8 button = ev->cbutton.button;
     if (button == SDL_CONTROLLER_BUTTON_BACK) {
         if (ev->type == SDL_CONTROLLERBUTTONDOWN) {
@@ -2303,70 +2306,16 @@ static int sdl_display_shortcut(SDL_Event *ev)
 
 int sdl_left_stick_deflected(int *out_ax, int *out_ay)
 {
-    const int deadzone = 8500;
-    int best_ax = 0, best_ay = 0, best_mag = 0;
     if (g_last_touch_ms != 0 && SDL_GetTicks() - g_last_touch_ms < 250u)
         return 0;
-    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++) {
-        if (g_open_pads[i]) {
-            int lx = SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_LEFTX);
-            int ly = SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_LEFTY);
-            int lmag = (lx < 0 ? -lx : lx) + (ly < 0 ? -ly : ly);
-            if (((lx < -deadzone || lx > deadzone) ||
-                 (ly < -deadzone || ly > deadzone)) && lmag > best_mag) {
-                best_ax = lx;
-                best_ay = ly;
-                best_mag = lmag;
-            }
-        } else if (g_open_joys[i]) {
-            int ax = SDL_JoystickGetAxis(g_open_joys[i], 0);
-            int ay = SDL_JoystickGetAxis(g_open_joys[i], 1);
-            int mag = (ax < 0 ? -ax : ax) + (ay < 0 ? -ay : ay);
-            if (((ax < -deadzone || ax > deadzone) ||
-                 (ay < -deadzone || ay > deadzone)) && mag > best_mag) {
-                best_ax = ax;
-                best_ay = ay;
-                best_mag = mag;
-            }
-        }
-    }
-    if (out_ax) *out_ax = best_ax;
-    if (out_ay) *out_ay = best_ay;
-    return best_mag > 0 ? 1 : 0;
+    return realmrun_sdl_input_left_stick_deflected(out_ax, out_ay);
 }
 
 static int sdl_right_stick_deflected(int *out_ax, int *out_ay)
 {
-    const int deadzone = 8500;
-    int best_ax = 0, best_ay = 0, best_mag = 0;
     if (g_last_touch_ms != 0 && SDL_GetTicks() - g_last_touch_ms < 250u)
         return 0;
-    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++) {
-        if (g_open_pads[i]) {
-            int rx = SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_RIGHTX);
-            int ry = SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_RIGHTY);
-            int rmag = (rx < 0 ? -rx : rx) + (ry < 0 ? -ry : ry);
-            if (((rx < -deadzone || rx > deadzone) ||
-                 (ry < -deadzone || ry > deadzone)) && rmag > best_mag) {
-                best_ax = rx;
-                best_ay = ry;
-                best_mag = rmag;
-            }
-        } else if (g_open_joys[i] && SDL_JoystickNumAxes(g_open_joys[i]) >= 4) {
-            int rx = SDL_JoystickGetAxis(g_open_joys[i], 2);
-            int ry = SDL_JoystickGetAxis(g_open_joys[i], 3);
-            int rmag = (rx < 0 ? -rx : rx) + (ry < 0 ? -ry : ry);
-            if (((rx < -deadzone || rx > deadzone) ||
-                 (ry < -deadzone || ry > deadzone)) && rmag > best_mag) {
-                best_ax = rx;
-                best_ay = ry;
-                best_mag = rmag;
-            }
-        }
-    }
-    if (out_ax) *out_ax = best_ax;
-    if (out_ay) *out_ay = best_ay;
-    return best_mag > 0 ? 1 : 0;
+    return realmrun_sdl_input_right_stick_deflected(out_ax, out_ay);
 }
 
 static int sdl_any_stick_deflected(int *out_ax, int *out_ay)
@@ -2541,151 +2490,6 @@ static int sdl_poll_right_stick_camera(realmrun_frontend_session *fs,
     return 1;
 }
 
-static void sdl_close_controller_slot(int i)
-{
-    if (g_open_pads[i]) {
-        SDL_GameControllerClose(g_open_pads[i]);
-        g_open_pads[i] = NULL;
-    }
-    if (g_open_joys[i]) {
-        SDL_JoystickClose(g_open_joys[i]);
-        g_open_joys[i] = NULL;
-    }
-    g_open_pad_ids[i] = -1;
-    g_pad_back_state[i] = PAD_BACK_UP;
-}
-
-static void sdl_sync_open_controllers(void)
-{
-    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER) &&
-        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
-        return;
-    SDL_GameControllerEventState(SDL_ENABLE);
-    SDL_JoystickEventState(SDL_ENABLE);
-    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++) {
-        if ((g_open_pads[i] && !SDL_GameControllerGetAttached(g_open_pads[i])) ||
-            (g_open_joys[i] && !SDL_JoystickGetAttached(g_open_joys[i])))
-            sdl_close_controller_slot(i);
-    }
-    int n = SDL_NumJoysticks();
-    for (int i = 0; i < n; i++) {
-        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
-        if (id < 0)
-            continue;
-        int slot = -1;
-        int j;
-        for (j = 0; j < SDL_MAX_OPEN_PADS; j++) {
-            if (g_open_pads[j] || g_open_joys[j]) {
-                if (g_open_pad_ids[j] == id)
-                    break;
-            } else if (slot < 0) {
-                slot = j;
-            }
-        }
-        if (j < SDL_MAX_OPEN_PADS || slot < 0)
-            continue;
-        if (SDL_IsGameController(i))
-            g_open_pads[slot] = SDL_GameControllerOpen(i);
-        else
-            g_open_joys[slot] = SDL_JoystickOpen(i);
-        if (g_open_pads[slot] || g_open_joys[slot])
-            g_open_pad_ids[slot] = id;
-    }
-}
-
-static int sdl_has_open_controller(void)
-{
-    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++)
-        if (g_open_pads[i] || g_open_joys[i]) return 1;
-    return 0;
-}
-
-static void sdl_close_all_controllers(void)
-{
-    for (int i = 0; i < SDL_MAX_OPEN_PADS; i++)
-        sdl_close_controller_slot(i);
-}
-
-static int sdl_handle_controller_hotplug(const SDL_Event *ev)
-{
-    if (ev->type == SDL_CONTROLLERDEVICEADDED || ev->type == SDL_JOYDEVICEADDED) {
-        sdl_sync_open_controllers();
-        return 1;
-    }
-    if (ev->type == SDL_CONTROLLERDEVICEREMOVED || ev->type == SDL_JOYDEVICEREMOVED) {
-        SDL_JoystickID id = ev->type == SDL_CONTROLLERDEVICEREMOVED
-            ? ev->cdevice.which : ev->jdevice.which;
-        for (int i = 0; i < SDL_MAX_OPEN_PADS; i++) {
-            if ((g_open_pads[i] || g_open_joys[i]) && g_open_pad_ids[i] == id) {
-                sdl_close_controller_slot(i);
-                break;
-            }
-        }
-        return 1;
-    }
-    return 0;
-}
-
-static int sdl_extract_pad_nav(const SDL_Event *ev,
-                               int *dx, int *dy,
-                               int *btn_a, int *btn_b,
-                               int *btn_x, int *btn_y,
-                               int *btn_start, int *btn_back,
-                               int *btn_lb, int *btn_rb)
-{
-    *dx = 0; *dy = 0;
-    *btn_a = 0; *btn_b = 0; *btn_x = 0; *btn_y = 0;
-    *btn_start = 0; *btn_back = 0; *btn_lb = 0; *btn_rb = 0;
-    if (!ev) return 0;
-
-    if (sdl_handle_controller_hotplug(ev))
-        return 0;
-    if (ev->type == SDL_CONTROLLERBUTTONDOWN) {
-        switch (ev->cbutton.button) {
-        case SDL_CONTROLLER_BUTTON_DPAD_UP:       *dy = -1; return 1;
-        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     *dy =  1; return 1;
-        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     *dx = -1; return 1;
-        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    *dx =  1; return 1;
-        case SDL_CONTROLLER_BUTTON_A:             *btn_a = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_B:             *btn_b = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_X:             *btn_x = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_Y:             *btn_y = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_START:         *btn_start = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_BACK:
-        case SDL_CONTROLLER_BUTTON_GUIDE:         *btn_back = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  *btn_lb = 1; return 1;
-        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: *btn_rb = 1; return 1;
-        default: return 0;
-        }
-    }
-    /* Note: SDL_CONTROLLERAXISMOTION is intentionally NOT converted to D-pad
-     * steps here; the analog stick smoothly moves the software mouse cursor
-     * via sdl_poll_stick_cursor() while D-pad/buttons keep cursor_visible=0. */
-    /* Raw SDL_Joystick fallback for controllers not in SDL_GameController DB */
-    if (ev->type == SDL_JOYHATMOTION &&
-        SDL_GameControllerFromInstanceID(ev->jhat.which) == NULL) {
-        if (ev->jhat.value & SDL_HAT_UP)    { *dy = -1; return 1; }
-        if (ev->jhat.value & SDL_HAT_DOWN)  { *dy =  1; return 1; }
-        if (ev->jhat.value & SDL_HAT_LEFT)  { *dx = -1; return 1; }
-        if (ev->jhat.value & SDL_HAT_RIGHT) { *dx =  1; return 1; }
-    }
-    if (ev->type == SDL_JOYBUTTONDOWN &&
-        SDL_GameControllerFromInstanceID(ev->jbutton.which) == NULL) {
-        switch (ev->jbutton.button) {
-        case 0: *btn_a = 1; return 1;
-        case 1: *btn_b = 1; return 1;
-        case 2: *btn_x = 1; return 1;
-        case 3: *btn_y = 1; return 1;
-        case 4: *btn_lb = 1; return 1;
-        case 5: *btn_rb = 1; return 1;
-        case 6: *btn_back = 1; return 1;
-        case 7: *btn_start = 1; return 1;
-        default: return 0;
-        }
-    }
-    return 0;
-}
-
 /* Campaign GUI state (definitions at the campaign-flow section below):
  * borrowed here so the persisted carry-over can ride the session-open seam
  * instead of a post-phase apply that ran AFTER the opening AI turns
@@ -2750,8 +2554,8 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
 
     /* Register live controllers before apply_seats so pads are known, while
      * keeping KMT-ready defaults on the first active scenario faction. */
-    sdl_sync_open_controllers();
-    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+    realmrun_sdl_input_sync_controllers();
+    for (int i = 0; realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER) && i < SDL_NumJoysticks(); i++) {
         if (!SDL_IsGameController(i))
             continue;
         char guid[64];
@@ -2795,11 +2599,11 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
     realmrun_setup_chrome_layout chrome_layout;
     realmrun_setup_chrome_default_layout(&chrome_layout);
 
-    const char *vfs_root = opts->setup_data_dir ? opts->setup_data_dir
-                                                : opts->setup_scenario_dir;
+    const char *vfs_root = sdl_vfs_base(opts);
+    if (!vfs_root || !*vfs_root) vfs_root = opts->setup_scenario_dir;
     if (vfs_root) {
         realmrun_vfs *svfs = NULL;
-        if (realmrun_vfs_open(&svfs, vfs_root, NULL, NULL) == REALMRUN_OK && svfs) {
+        if (realmrun_vfs_open(&svfs, vfs_root, sdl_vfs_ovl(opts), NULL) == REALMRUN_OK && svfs) {
             (void)sdl_load_pcx(svfs, "picts/setupscr.pcx", "setupscr.pcx", &setup_art);
             (void)sdl_load_pcx(svfs, "picts/but_setu.pcx", "sets/fantasy/but_setu.pcx", &but_setu);
             (void)sdl_load_pcx(svfs, "sets/fantasy/lvl.pcx", "lvl.pcx", &lvl_art);
@@ -2863,8 +2667,8 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
     };
 
     /* Live pads join before the first draw (connection-order pre-fill). */
-    sdl_sync_open_controllers();
-    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+    realmrun_sdl_input_sync_controllers();
+    for (int i = 0; realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER) && i < SDL_NumJoysticks(); i++) {
         if (!SDL_IsGameController(i))
             continue;
         char guid[64];
@@ -2885,7 +2689,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
     int quit_after = 0;
     for (;;) {
         SDL_Event ev;
-        int got_ev = SDL_WaitEventTimeout(&ev, sdl_has_open_controller() ? 16 : 250);
+        int got_ev = SDL_WaitEventTimeout(&ev, realmrun_sdl_input_has_controller() ? 16 : 250);
         int sdx = 0, sdy = 0;
         if (sdl_poll_menu_stick_nav(&sdx, &sdy)) {
             g_cursor_visible = 0;
@@ -2908,6 +2712,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
         if (!got_ev)
             continue;
         do {
+            if (!realmrun_sdl_input_event_allowed(&ev)) continue;
             if (ev.type == SDL_WINDOWEVENT) {
                 sdl_handle_window_options(s->win, opts->audio, &ev.window);
                 if (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
@@ -2917,7 +2722,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
             realmrun_setup_action act = (realmrun_setup_action)0;
             int have_act = 1;
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-            if (sdl_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb)) {
+            if (realmrun_sdl_input_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb)) {
                 if (g_cursor_visible) {
                     g_cursor_visible = 0;
                     setup_render(s, &scr, &chrome_cfg);
@@ -3052,7 +2857,8 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
                 break;
             }
             case SDL_CONTROLLERDEVICEADDED: {
-                sdl_handle_controller_hotplug(&ev);
+                realmrun_sdl_input_handle_hotplug(&ev);
+                if (!realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER)) break;
                 char guid[64];
                 int di = ev.cdevice.which;
                 SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(di),
@@ -3066,7 +2872,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
                 break;
             }
             case SDL_CONTROLLERDEVICEREMOVED:
-                sdl_handle_controller_hotplug(&ev);
+                realmrun_sdl_input_handle_hotplug(&ev);
                 realmrun_seats_pad_removed(
                     seats, (realmrun_instance_id)ev.cdevice.which);
                 realmrun_setup_refresh(&scr);
@@ -3075,7 +2881,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
                 break;
             case SDL_JOYDEVICEADDED:
             case SDL_JOYDEVICEREMOVED:
-                sdl_handle_controller_hotplug(&ev);
+                realmrun_sdl_input_handle_hotplug(&ev);
                 have_act = 0;
                 break;
             default:
@@ -3131,7 +2937,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
             } else if (res == REALMRUN_SETUP_RESULT_SAME_AS_LAST) {
                 if (realmrun_setup_load_last(&scr, "/tmp/realmrun_last_setup.seats") == REALMRUN_OK) {
                     realmrun_seats_set_hotseat(seats, 1);
-                    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+                    for (int i = 0; realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER) && i < SDL_NumJoysticks(); i++) {
                         if (!SDL_IsGameController(i))
                             continue;
                         char guid[64];
@@ -3179,6 +2985,7 @@ static int sdl_setup_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
                 fopts.seats             = seats;
                 fopts.setup             = &started;
                 fopts.data_dir          = opts->setup_data_dir;
+                fopts.overlay_dir = opts->setup_overlay_dir;
                 fopts.rules_name        = sdl_setup_rules_name(opts, NULL);
                 if (opts->have_codepatch)
                     fopts.codepatch = &opts->codepatch;
@@ -3246,16 +3053,16 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
                             realmrun_sdl_audio *audio, int *out_quit)
 {
     *out_quit = 0;
-    if (s->fb->w != REALMRUN_MOVIE_W || s->fb->h != REALMRUN_MOVIE_H) {
-        fprintf(stderr,
-                "realmrun: --movie: needs the 640x480 logical size, skipping\n");
-        return;
-    }
+    if (!s || !s->fb || s->fb->w <= 0 || s->fb->h <= 0) return;
 
     /* VFS over the file's directory keeps --movie self-contained (a --data
      * root would also resolve it; the movie API is VFS-based). */
     char dirbuf[1024];
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
     const char *name = path;
     const char *dir = ".";
     if (slash) {
@@ -3264,7 +3071,13 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
             fprintf(stderr, "realmrun: --movie: path too long\n");
             return;
         }
-        if (n) { memcpy(dirbuf, path, n); dirbuf[n] = '\0'; dir = dirbuf; }
+        if (!n) n = 1;
+#ifdef _WIN32
+        else if (n == 2 && ((path[0] >= 'A' && path[0] <= 'Z') ||
+                            (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':')
+            n = 3;
+#endif
+        memcpy(dirbuf, path, n); dirbuf[n] = '\0'; dir = dirbuf;
         name = slash + 1;
     }
 
@@ -3298,14 +3111,57 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
     }
 
     int hidden = 0;
+    uint8_t *mv_buf = NULL;
+    if (s->fb->w != (int)REALMRUN_MOVIE_W || s->fb->h != (int)REALMRUN_MOVIE_H) {
+        mv_buf = malloc(REALMRUN_MOVIE_PIXELS);
+        if (!mv_buf) {
+            fprintf(stderr, "realmrun: --movie: out of memory\n");
+            goto done;
+        }
+    }
     uint32_t frame_due = SDL_GetTicks();
     for (;;) {
         int has_frame = 0;
-        e = realmrun_movie_next(&mv, s->fb->pixels,
-                                (size_t)s->fb->w * (size_t)s->fb->h,
+        e = realmrun_movie_next(&mv, mv_buf ? mv_buf : s->fb->pixels,
+                                REALMRUN_MOVIE_PIXELS,
                                 s->fb->palette, &has_frame);
         if (e != REALMRUN_OK || !has_frame)
             break; /* EOF, error, or paused-hidden at drain */
+        if (mv_buf) {
+            unsigned darkest = 0, min_sum = 3u * 255u * 255u + 1u;
+            for (unsigned i = 0; i < 256; ++i) {
+                unsigned r = s->fb->palette[3 * i];
+                unsigned g = s->fb->palette[3 * i + 1];
+                unsigned b = s->fb->palette[3 * i + 2];
+                unsigned sum = r * r + g * g + b * b;
+                if (sum < min_sum) { min_sum = sum; darkest = i; }
+            }
+            memset(s->fb->pixels, (int)darkest, (size_t)s->fb->w * (size_t)s->fb->h);
+            if (s->fb->w >= (int)REALMRUN_MOVIE_W && s->fb->h >= (int)REALMRUN_MOVIE_H) {
+                size_t off_x = (size_t)(s->fb->w - (int)REALMRUN_MOVIE_W) / 2;
+                size_t off_y = (size_t)(s->fb->h - (int)REALMRUN_MOVIE_H) / 2;
+                for (size_t y = 0; y < REALMRUN_MOVIE_H; ++y)
+                    memcpy(s->fb->pixels + (off_y + y) * (size_t)s->fb->w + off_x,
+                           mv_buf + y * REALMRUN_MOVIE_W, REALMRUN_MOVIE_W);
+            } else {
+                int fb_w = s->fb->w, fb_h = s->fb->h, dst_w, dst_h;
+                if ((uint64_t)fb_w * REALMRUN_MOVIE_H <= (uint64_t)fb_h * REALMRUN_MOVIE_W) {
+                    dst_w = fb_w;
+                    dst_h = (int)(((uint64_t)fb_w * REALMRUN_MOVIE_H) / REALMRUN_MOVIE_W);
+                } else {
+                    dst_h = fb_h;
+                    dst_w = (int)(((uint64_t)fb_h * REALMRUN_MOVIE_W) / REALMRUN_MOVIE_H);
+                }
+                if (dst_w < 1) dst_w = 1;
+                if (dst_h < 1) dst_h = 1;
+                int off_x = (fb_w - dst_w) / 2, off_y = (fb_h - dst_h) / 2;
+                for (int y = 0; y < dst_h; ++y)
+                    for (int x = 0; x < dst_w; ++x)
+                        s->fb->pixels[(size_t)(off_y + y) * (size_t)fb_w + (size_t)(off_x + x)] =
+                            mv_buf[(size_t)((uint64_t)y * REALMRUN_MOVIE_H / (unsigned)dst_h) *
+                                   REALMRUN_MOVIE_W + (size_t)((uint64_t)x * REALMRUN_MOVIE_W / (unsigned)dst_w)];
+            }
+        }
         setup_present(s);
 
         uint32_t dur = mv.duration_ms ? mv.duration_ms : 1u;
@@ -3317,6 +3173,8 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
                 SDL_Event hev;
                 if (!SDL_WaitEvent(&hev))
                     goto done;
+                (void)realmrun_sdl_input_event_allowed(&hev);
+                realmrun_sdl_input_handle_hotplug(&hev);
                 if (hev.type == SDL_QUIT) {
                     *out_quit = 1;
                     goto done;
@@ -3325,7 +3183,9 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
                     (hev.window.event == SDL_WINDOWEVENT_SHOWN ||
                      hev.window.event == SDL_WINDOWEVENT_RESTORED)) {
                     hidden = 0;
+                    realmrun_sdl_input_sync_controllers();
                     realmrun_movie_set_paused(&mv, 0);
+                    if (audio) realmrun_sdl_audio_set_hidden(audio, 0);
                     frame_due = SDL_GetTicks(); /* resume fresh */
                 }
                 continue;
@@ -3336,17 +3196,20 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
             SDL_Event ev;
             int got = SDL_WaitEventTimeout(&ev, (Uint32)wait);
             if (got) {
+                if (!realmrun_sdl_input_event_allowed(&ev)) continue;
                 if (ev.type == SDL_QUIT) {
                     *out_quit = 1;
                     goto done;
                 }
                 if (ev.type == SDL_WINDOWEVENT &&
-                    ev.window.event == SDL_WINDOWEVENT_HIDDEN) {
+                    (ev.window.event == SDL_WINDOWEVENT_HIDDEN ||
+                     ev.window.event == SDL_WINDOWEVENT_MINIMIZED)) {
                     hidden = 1;
                     realmrun_movie_set_paused(&mv, 1);
+                    if (audio) realmrun_sdl_audio_set_hidden(audio, 1);
                     continue;
                 }
-                if (sdl_handle_controller_hotplug(&ev))
+                if (realmrun_sdl_input_handle_hotplug(&ev))
                     continue;
                 if (ev.type == SDL_KEYDOWN || ev.type == SDL_MOUSEBUTTONDOWN ||
                     ev.type == SDL_FINGERDOWN || ev.type == SDL_CONTROLLERBUTTONDOWN ||
@@ -3360,6 +3223,8 @@ static void sdl_movie_phase(sdl_surface *s, const char *path,
         }
     }
 done:
+    if (hidden && audio) realmrun_sdl_audio_set_hidden(audio, 0);
+    free(mv_buf);
     realmrun_movie_close(&mv);
     if (audio) realmrun_sdl_audio_movie_flush(audio); /* EOF/skip: cut stale */
     realmrun_vfs_close(vfs);
@@ -3685,9 +3550,8 @@ static void sdl_scan_scn_folder(const char *scn_root, sdl_scn_entry *list,
     closedir(d);
 }
 
-static int sdl_scan_scenarios(const char *data_dir, sdl_scn_entry *list, int max_n)
+static int sdl_scan_scenarios(const char *data_dir, sdl_scn_entry *list, int max_n, int n)
 {
-    int n = 0;
     char scn_root[512];
     if (data_dir && *data_dir &&
         sdl_find_subdir_ci(data_dir, "SCENARIO", scn_root, sizeof(scn_root)))
@@ -3708,17 +3572,39 @@ static int sdl_scan_scenarios(const char *data_dir, sdl_scn_entry *list, int max
     return n;
 }
 
-static int sdl_scan_campaigns(const char *data_dir, sdl_camp_entry *list, int max_n)
+static int sdl_scan_campaigns(const char *data_dir, sdl_camp_entry *list, int max_n, int n,
+                              const char *filter, const char *shadow_dir)
 {
     char camp_root[512];
     if (!sdl_find_subdir_ci(data_dir, "CAMPAIGN", camp_root, sizeof(camp_root)))
-        return 0;
+        return n;
     DIR *d = opendir(camp_root);
-    if (!d) return 0;
-    int n = 0;
+    if (!d) return n;
     struct dirent *de;
+    char shadow_root[512] = {0};
+    if (shadow_dir && *shadow_dir)
+        sdl_find_subdir_ci(shadow_dir, "CAMPAIGN", shadow_root, sizeof(shadow_root));
     while ((de = readdir(d)) != NULL && n < max_n) {
         if (de->d_name[0] == '.') continue;
+        int dup = 0;
+        for (int i = 0; i < n; i++) {
+            const char *code = strrchr(list[i].dir_path, '/');
+            if (strcasecmp(code ? code + 1 : list[i].dir_path, de->d_name) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (shadow_root[0]) {
+            char shadow_sub[1024], shadow_cdat[1024];
+            if (sdl_find_subdir_ci(shadow_root, de->d_name, shadow_sub, sizeof(shadow_sub)) &&
+                sdl_find_subdir_ci(shadow_sub, "CAMPAIGN.DAT", shadow_cdat, sizeof(shadow_cdat))) {
+                FILE *sfp = fopen(shadow_cdat, "rb");
+                unsigned char sbuf[60]; int shadow_ok = sfp && fread(sbuf, 1, sizeof(sbuf), sfp) == sizeof(sbuf);
+                if (sfp) fclose(sfp);
+                if (shadow_ok) continue;
+            }
+        }
         char sub[1024];
         snprintf(sub, sizeof(sub), "%s/%s", camp_root, de->d_name);
         char cdat[1024];
@@ -3742,6 +3628,9 @@ static int sdl_scan_campaigns(const char *data_dir, sdl_camp_entry *list, int ma
         e->title[tlen] = '\0';
         if (tlen == 0)
             snprintf(e->title, sizeof(e->title), "%.31s", de->d_name);
+        if (filter && *filter && strcasecmp(filter, "all") != 0 &&
+            strcasecmp(de->d_name, filter) != 0 && strcasecmp(e->title, filter) != 0)
+            continue;
         /* S-M6-02 / campaign.h: chapter count at 0x2c, first scenario code at 0x2e */
         e->chapters = (int)((uint16_t)buf[0x2c] | ((uint16_t)buf[0x2d] << 8));
         if (e->chapters <= 0 || e->chapters > 32) e->chapters = 8;
@@ -3819,6 +3708,7 @@ static int sdl_find_scn_by_tag(const char *data_dir, const char *tag,
  * endgame win hook. */
 static char g_campaign_dir[512];
 static char g_campaign_data_dir[512];
+static char g_campaign_overlay_dir[512];
 static struct realmrun_sdl_audio *g_loop_audio; /* borrowed opts->audio for cutscenes */
 static realmrun_campaign_carry g_campaign_carry; /* persisted roster for the GUI session */
 static int g_campaign_episode = -1; /* episode the launched run started (-1: unknown/fallback) */
@@ -3837,17 +3727,34 @@ void realmrun_campaign_carry_apply(realmrun_game *g, const realmrun_campaign_car
  * written by campaign_game.h; NOT the original SAV, which stays (?) open). */
 #define SDL_CAMPAIGN_PROGRESS_FILE "PROGRESS.RRCP"
 
+static int sdl_campaign_scenario_dir(const char *data_dir, const char *overlay_dir,
+                                     const char *code, char *out, size_t cap)
+{
+    char root[512], file[1024];
+    const char *dirs[] = { overlay_dir, data_dir };
+    if (!code || !*code) return 0;
+    for (size_t i = 0; i < 2; i++)
+        if (dirs[i] && *dirs[i] &&
+            sdl_find_subdir_ci(dirs[i], "SCENARIO", root, sizeof(root)) &&
+            sdl_find_subdir_ci(root, code, out, cap) &&
+            (i != 0 || (sdl_find_subdir_ci(out, "MAP.DAT", file, sizeof(file)) &&
+                        sdl_find_subdir_ci(out, "SIDES.DAT", file, sizeof(file))))) return 1;
+    return 0;
+}
+
 /* Resolves the campaign's CURRENT episode scenario dir through the persisted
  * progress file (missing/corrupt progress falls back to episode 0; a finished
  * run restarts at episode 0), so the GUI no longer always starts episode 1.
  * Returns 1 and fills out_dir on success (legacy first-tag fallback last). */
 static int sdl_campaign_launch_episode(const char *data_dir,
+                                       const char *overlay_dir,
                                        const sdl_camp_entry *camp,
                                        const sdl_scn_entry *scns, int nscns,
                                        char *out_dir, size_t out_cap)
 {
     g_campaign_dir[0] = '\0';
     g_campaign_data_dir[0] = '\0';
+    g_campaign_overlay_dir[0] = '\0';
     g_campaign_title[0] = '\0';
     g_campaign_resign_loaded = 0;
     g_campaign_resign_refused = 0;
@@ -3888,10 +3795,7 @@ static int sdl_campaign_launch_episode(const char *data_dir,
                     /* Direct dir resolution only: sdl_resolve_scn_tag's
                      * scns[0] fallback would silently launch the WRONG
                      * episode while g_campaign_episode says ep. */
-                    char scn_root[512];
-                    if (code && sdl_find_subdir_ci(data_dir, "SCENARIO",
-                                                   scn_root, sizeof(scn_root)) &&
-                        sdl_find_subdir_ci(scn_root, code, out_dir, out_cap))
+                    if (sdl_campaign_scenario_dir(data_dir, overlay_dir, code, out_dir, out_cap))
                         ok = 1;
                 }
                 free(cg);
@@ -3905,16 +3809,16 @@ static int sdl_campaign_launch_episode(const char *data_dir,
     /* Unparseable CAMPAIGN.DAT: legacy episode-1 scenario launch with NO
      * campaign flow (no progress file, no win advance, no cutscene) - a
      * scns[0] fallback must never masquerade as a campaign episode. */
-    if (!ok && !had_progress && camp->first_scn_tag[0] && data_dir) {
-        char scn_root[512];
-        if (sdl_find_subdir_ci(data_dir, "SCENARIO", scn_root, sizeof(scn_root)) &&
-            sdl_find_subdir_ci(scn_root, camp->first_scn_tag, out_dir, out_cap))
+    if (!ok && !had_progress && camp->first_scn_tag[0]) {
+        if (sdl_campaign_scenario_dir(data_dir, overlay_dir, camp->first_scn_tag, out_dir, out_cap))
             return 1;
     }
     if (ok) {
         snprintf(g_campaign_dir, sizeof(g_campaign_dir), "%s", camp->dir_path);
         if (data_dir)
             snprintf(g_campaign_data_dir, sizeof(g_campaign_data_dir), "%s", data_dir);
+        if (overlay_dir)
+            snprintf(g_campaign_overlay_dir, sizeof(g_campaign_overlay_dir), "%s", overlay_dir);
         snprintf(g_campaign_title, sizeof(g_campaign_title), "%.63s",
                  camp->title[0] ? camp->title : "Campaign");
     }
@@ -4038,15 +3942,26 @@ static void sdl_campaign_advance_win(sdl_surface *surf, realmrun_frontend_sessio
                             }
                         }
                         const char *code = realmrun_campaign_scenario_code(&cam, next_ep);
-                        if (!intro[0] && code && code[0] && g_campaign_data_dir[0]) {
-                            char scn_root[512], scn_dir[1024];
-                            if (sdl_find_subdir_ci(g_campaign_data_dir, "SCENARIO",
-                                                   scn_root, sizeof(scn_root)) &&
-                                sdl_find_subdir_ci(scn_root, code, scn_dir, sizeof(scn_dir)))
+                        if (!intro[0] && code && code[0]) {
+                            char scn_dir[1024];
+                            if (sdl_campaign_scenario_dir(g_campaign_data_dir, g_campaign_overlay_dir,
+                                                          code, scn_dir, sizeof(scn_dir)))
+                                sdl_find_subdir_ci(scn_dir, "INTRO.SMK", intro, sizeof(intro));
+                            if (!intro[0] && g_campaign_overlay_dir[0] &&
+                                sdl_campaign_scenario_dir(g_campaign_data_dir, NULL,
+                                                          code, scn_dir, sizeof(scn_dir)))
                                 sdl_find_subdir_ci(scn_dir, "INTRO.SMK", intro, sizeof(intro));
                         }
                         if (!intro[0])
                             sdl_find_subdir_ci(g_campaign_dir, "INTRO.SMK", intro, sizeof(intro));
+                        if (!intro[0] && g_campaign_overlay_dir[0]) {
+                            const char *cbase = strrchr(g_campaign_dir, '/');
+                            char root[1024], camp_dir[1024];
+                            cbase = cbase ? cbase + 1 : g_campaign_dir;
+                            if (sdl_find_subdir_ci(g_campaign_data_dir, "CAMPAIGN", root, sizeof(root)) &&
+                                sdl_find_subdir_ci(root, cbase, camp_dir, sizeof(camp_dir)))
+                                sdl_find_subdir_ci(camp_dir, "INTRO.SMK", intro, sizeof(intro));
+                        }
                         /* A quit during the endgame screen saved the progress
                          * above but must not chain into cutscene playback
                          * (review 2026-11-16 round 2, finding 2). */
@@ -4068,15 +3983,12 @@ static void sdl_campaign_advance_win(sdl_surface *surf, realmrun_frontend_sessio
                             !realmrun_campaign_game_finished(cg)) {
                             int nep = realmrun_campaign_current(&cg->progress);
                             const char *ncode = realmrun_campaign_scenario_code(&cam, nep);
-                            char scn_root[512];
                             /* Resolve through a scratch buffer: on overflow
                              * sdl_find_subdir_ci leaves a truncated non-empty
                              * path, which must never reach the reopen tail. */
                             char nxt[512];
-                            if (ncode && g_campaign_data_dir[0] &&
-                                sdl_find_subdir_ci(g_campaign_data_dir, "SCENARIO",
-                                                   scn_root, sizeof(scn_root)) &&
-                                sdl_find_subdir_ci(scn_root, ncode, nxt, sizeof(nxt))) {
+                            if (sdl_campaign_scenario_dir(g_campaign_data_dir, g_campaign_overlay_dir,
+                                                          ncode, nxt, sizeof(nxt))) {
                                 snprintf(g_campaign_next_dir,
                                          sizeof(g_campaign_next_dir), "%s", nxt);
                                 g_campaign_episode = nep;
@@ -4423,11 +4335,12 @@ static void sdl_show_campaign_story_screen(sdl_surface *s,
         }
 
         SDL_Event ev;
-        if (!SDL_WaitEventTimeout(&ev, sdl_has_open_controller() ? 16 : 250))
+        if (!SDL_WaitEventTimeout(&ev, realmrun_sdl_input_has_controller() ? 16 : 250))
             continue;
         do {
+            if (!realmrun_sdl_input_event_allowed(&ev)) continue;
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-            int has_pad = sdl_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
+            int has_pad = realmrun_sdl_input_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
             if (ev.type == SDL_QUIT) {
                 if (out_quit) *out_quit = 1;
                 running = 0;
@@ -4602,7 +4515,8 @@ static int sdl_campaign_try_rules_open(sdl_surface *s,
 
     memset(seats, 0, sizeof(*seats));
     realmrun_seats_init(seats, REALMRUN_SIDES_COUNT);
-    sdl_sync_open_controllers();
+    realmrun_sdl_input_sync_controllers();
+    if (realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER))
     for (int i = 0; i < SDL_NumJoysticks(); i++) {
         if (!SDL_IsGameController(i)) continue;
         char guid[64];
@@ -4683,6 +4597,7 @@ static int sdl_campaign_try_rules_open(sdl_surface *s,
     fopts.seats = seats;
     fopts.setup = &ng_setup;
     fopts.data_dir = opts->setup_data_dir;
+    fopts.overlay_dir = opts->setup_overlay_dir;
     fopts.rules_name = sdl_setup_rules_name(opts, NULL);
     if (opts->have_codepatch)
         fopts.codepatch = &opts->codepatch;
@@ -4842,6 +4757,7 @@ static int sdl_campaign_resign_check(sdl_surface *surf,
 
         SDL_Event rev;
         while (SDL_PollEvent(&rev)) {
+            if (!realmrun_sdl_input_event_allowed(&rev)) continue;
             if (rev.type == SDL_QUIT) {
                 g_endgame_quit = 1;
                 return 0;
@@ -5641,8 +5557,8 @@ static int sdl_editor_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
     realmrun_vfs *dvfs = NULL;
     realmrun_pcx but_med;
     memset(&but_med, 0, sizeof(but_med));
-    if (opts->setup_data_dir && *opts->setup_data_dir &&
-        realmrun_vfs_open(&dvfs, opts->setup_data_dir, NULL, NULL) == REALMRUN_OK) {
+    if (sdl_vfs_base(opts) && *sdl_vfs_base(opts) &&
+        realmrun_vfs_open(&dvfs, sdl_vfs_base(opts), sdl_vfs_ovl(opts), NULL) == REALMRUN_OK) {
         sdl_load_pcx(dvfs, "sets/fantasy/but_med.pcx", "picts/but_med.pcx", &but_med);
         if (!g_menu_cursors_art.pixels)
             sdl_load_pcx(dvfs, "picts/cursors.pcx", "sets/fantasy/cursors.pcx", &g_menu_cursors_art);
@@ -5785,9 +5701,10 @@ static int sdl_editor_phase(sdl_surface *s, const realmrun_sdl_loop_opts *opts,
         }
 
         SDL_Event ev;
-        if (!SDL_WaitEventTimeout(&ev, sdl_has_open_controller() ? 16 : 250))
+        if (!SDL_WaitEventTimeout(&ev, realmrun_sdl_input_has_controller() ? 16 : 250))
             continue;
         do {
+            if (!realmrun_sdl_input_event_allowed(&ev)) continue;
             if (ev.type == SDL_QUIT) {
                 if (out_quit) *out_quit = 1;
                 running = 0;
@@ -6038,11 +5955,11 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
 {
     *out_started = 0;
     sdl_phase("menu", NULL);
-    if (!opts->setup_data_dir || !*opts->setup_data_dir)
+    if (!sdl_vfs_base(opts) || !*sdl_vfs_base(opts))
         return 0;
 
     realmrun_vfs *dvfs = NULL;
-    if (realmrun_vfs_open(&dvfs, opts->setup_data_dir, NULL, NULL) != REALMRUN_OK)
+    if (realmrun_vfs_open(&dvfs, sdl_vfs_base(opts), sdl_vfs_ovl(opts), NULL) != REALMRUN_OK)
         return 0;
 
     realmrun_pcx startup_art, dlg_med, scr_pln, but_med, butt_std, camp_preview;
@@ -6057,8 +5974,21 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
 
     sdl_scn_entry *scns = calloc(128, sizeof(*scns));
     sdl_camp_entry *camps = calloc(32, sizeof(*camps));
-    int nscns = scns ? sdl_scan_scenarios(opts->setup_data_dir, scns, 128) : 0;
-    int ncamps = camps ? sdl_scan_campaigns(opts->setup_data_dir, camps, 32) : 0;
+    int nscns = 0, ncamps = 0;
+    const char *camp_filter = (opts->preset_campaigns[0] && strcasecmp(opts->preset_campaigns, "all") != 0)
+                              ? opts->preset_campaigns : NULL;
+    if (sdl_vfs_ovl(opts) && *sdl_vfs_ovl(opts)) {
+        if (scns) nscns = sdl_scan_scenarios(sdl_vfs_ovl(opts), scns, 128, nscns);
+        if (camps) ncamps = sdl_scan_campaigns(sdl_vfs_ovl(opts), camps, 32, ncamps, camp_filter, NULL);
+    }
+    if (scns) nscns = sdl_scan_scenarios(sdl_vfs_base(opts), scns, 128, nscns);
+    if (camps) ncamps = sdl_scan_campaigns(sdl_vfs_base(opts), camps, 32, ncamps, camp_filter, sdl_vfs_ovl(opts));
+    if (camps && camp_filter && ncamps == 0) {
+        fprintf(stderr, "realmrun: campaign '%s' not found; showing all campaigns\n", camp_filter);
+        if (sdl_vfs_ovl(opts) && *sdl_vfs_ovl(opts))
+            ncamps = sdl_scan_campaigns(sdl_vfs_ovl(opts), camps, 32, ncamps, NULL, NULL);
+        ncamps = sdl_scan_campaigns(sdl_vfs_base(opts), camps, 32, ncamps, NULL, sdl_vfs_ovl(opts));
+    }
 
     int screen = MM_SCREEN_HOME;
     int hover_btn = 1; /* Default highlight on NEW SCENARIO */
@@ -6089,7 +6019,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
     char load_err[96];
     load_err[0] = '\0';
 
-    sdl_sync_open_controllers();
+    realmrun_sdl_input_sync_controllers();
 
     /* Direct CLI --pbem-load resolution when --data DIR was supplied without --scenario: */
     if (opts->pbem_load_path && *opts->pbem_load_path && nscns > 0) {
@@ -6112,6 +6042,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                     fopts.scenario_dir = matched_scn;
                     fopts.seats        = seats;
                     fopts.data_dir     = opts->setup_data_dir;
+                    fopts.overlay_dir = opts->setup_overlay_dir;
                     fopts.rules_name   = sdl_setup_rules_name(opts, dvfs);
                     if (opts->have_codepatch) fopts.codepatch = &opts->codepatch;
                     if (realmrun_frontend_session_open(fs, &fopts) == REALMRUN_OK) {
@@ -6138,6 +6069,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                     fopts.scenario_dir = scns[i].dir_path;
                     fopts.seats        = seats;
                     fopts.data_dir     = opts->setup_data_dir;
+                    fopts.overlay_dir = opts->setup_overlay_dir;
                     fopts.rules_name   = sdl_setup_rules_name(opts, dvfs);
                     if (opts->have_codepatch) fopts.codepatch = &opts->codepatch;
                     if (realmrun_frontend_session_open(fs, &fopts) == REALMRUN_OK) {
@@ -6702,7 +6634,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
         }
 
         SDL_Event ev;
-        int got_ev = SDL_WaitEventTimeout(&ev, sdl_has_open_controller() ? 16 : 250);
+        int got_ev = SDL_WaitEventTimeout(&ev, realmrun_sdl_input_has_controller() ? 16 : 250);
         int sdx = 0, sdy = 0;
         if (sdl_poll_menu_stick_nav(&sdx, &sdy)) {
             g_cursor_visible = 0;
@@ -6748,14 +6680,16 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
          * campaign episode leaves the campaign context set for this run. */
         g_campaign_dir[0] = '\0';
         g_campaign_data_dir[0] = '\0';
+        g_campaign_overlay_dir[0] = '\0';
         do {
+            if (!realmrun_sdl_input_event_allowed(&ev)) continue;
             if (ev.type == SDL_QUIT) {
                 running = 0;
                 break;
             }
             if (ev.type == SDL_WINDOWEVENT)
                 sdl_handle_window_options(s->win, opts->audio, &ev.window);
-            if (sdl_handle_controller_hotplug(&ev))
+            if (realmrun_sdl_input_handle_hotplug(&ev))
                 continue;
             if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET) {
                 sdl_reset_framebuffer_texture(s);
@@ -6767,7 +6701,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                 continue;
             }
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-            int has_pad = sdl_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
+            int has_pad = realmrun_sdl_input_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
             if (ev.type == SDL_WINDOWEVENT &&
                 (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
                  ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)) {
@@ -6871,6 +6805,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                     else if (nav_right && g_campaign_difficulty < 2) { g_campaign_difficulty++; dirty = 1; }
                     else if (nav_ok && sel_camp >= 0 && sel_camp < ncamps) {
                         if (sdl_campaign_launch_episode(opts->setup_data_dir,
+                                                        opts->setup_overlay_dir,
                                                         &camps[sel_camp],
                                                         scns, nscns,
                                                         chosen_scn_dir, sizeof(chosen_scn_dir))) {
@@ -7127,6 +7062,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                         if (row < ncamps) {
                             if (sel_camp == row) {
                                 if (sdl_campaign_launch_episode(opts->setup_data_dir,
+                                                        opts->setup_overlay_dir,
                                                                 &camps[sel_camp],
                                                                 scns, nscns,
                                                                 chosen_scn_dir, sizeof(chosen_scn_dir))) {
@@ -7150,6 +7086,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                         if (from_pad_cursor) g_cursor_visible = 0;
                         if (sel_camp >= 0 && sel_camp < ncamps &&
                             sdl_campaign_launch_episode(opts->setup_data_dir,
+                                                        opts->setup_overlay_dir,
                                                         &camps[sel_camp],
                                                         scns, nscns,
                                                         chosen_scn_dir, sizeof(chosen_scn_dir))) {
@@ -7302,8 +7239,12 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
             int ed_quit = 0;
             int ed_play = sdl_editor_phase(s, opts, NULL, ed_play_dir,
                                            sizeof(ed_play_dir), &ed_quit);
-            if (scns)
-                nscns = sdl_scan_scenarios(opts->setup_data_dir, scns, 128);
+            if (scns) {
+                nscns = 0;
+                if (sdl_vfs_ovl(opts) && *sdl_vfs_ovl(opts))
+                    nscns = sdl_scan_scenarios(sdl_vfs_ovl(opts), scns, 128, nscns);
+                nscns = sdl_scan_scenarios(sdl_vfs_base(opts), scns, 128, nscns);
+            }
             if (ed_quit) {
                 running = 0;
                 break;
@@ -7365,6 +7306,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                                 fopts.scenario_dir = matched_scn;
                                 fopts.seats        = seats;
                                 fopts.data_dir     = opts->setup_data_dir;
+                                fopts.overlay_dir = opts->setup_overlay_dir;
                                 fopts.rules_name   = sdl_setup_rules_name(opts, dvfs);
                                 if (opts->have_codepatch)
                                     fopts.codepatch = &opts->codepatch;
@@ -7394,6 +7336,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                                 fopts.scenario_dir = scns[i].dir_path;
                                 fopts.seats        = seats;
                                 fopts.data_dir     = opts->setup_data_dir;
+                                fopts.overlay_dir = opts->setup_overlay_dir;
                                 fopts.rules_name   = sdl_setup_rules_name(opts, dvfs);
                                 if (opts->have_codepatch)
                                     fopts.codepatch = &opts->codepatch;
@@ -7434,6 +7377,7 @@ static int sdl_main_menu_phase(sdl_surface *s, realmrun_sdl_loop_opts *opts,
                         fopts.load_path    = save_path;
                         fopts.seats        = seats;
                         fopts.data_dir     = opts->setup_data_dir;
+                        fopts.overlay_dir = opts->setup_overlay_dir;
                         fopts.rules_name   = sdl_setup_rules_name(opts, dvfs);
                         if (opts->have_codepatch)
                             fopts.codepatch = &opts->codepatch;
@@ -9317,9 +9261,10 @@ static void sdl_music_rotate_if_eof(realmrun_sdl_audio *audio)
 static int sdl_ai_speed_effective(void)
 {
     SDL_PumpEvents();
-    if (SDL_GetKeyboardState(NULL)[SDL_SCANCODE_SPACE] || g_ai_touch_ff) return REALMRUN_AI_SPEED_INSTANT;
+    if (!realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_TOUCH)) g_ai_touch_ff = 0;
+    if ((realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_KEYBOARD) && SDL_GetKeyboardState(NULL)[SDL_SCANCODE_SPACE]) || (realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_TOUCH) && g_ai_touch_ff)) return REALMRUN_AI_SPEED_INSTANT;
     for (int i = 0; i < SDL_MAX_OPEN_PADS; i++)
-        if (g_open_pads[i] && SDL_GameControllerGetAxis(g_open_pads[i], SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) return REALMRUN_AI_SPEED_INSTANT;
+        if (realmrun_sdl_input_selected(REALMRUN_SDL_INPUT_CONTROLLER) && realmrun_sdl_input_pad_at(i) && SDL_GameControllerGetAxis(realmrun_sdl_input_pad_at(i), SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) return REALMRUN_AI_SPEED_INSTANT;
     return g_active_options.ai_speed;
 }
 
@@ -9812,6 +9757,7 @@ static int sdl_show_combat_screen_ex(sdl_surface *surf,
             SDL_Event cev;
             int dismissed = 0;
             while (SDL_PollEvent(&cev)) {
+                if (!realmrun_sdl_input_event_allowed(&cev)) continue;
                 if (cev.type == SDL_QUIT) {
                     g_quit_requested = 1;
                     return 1;
@@ -9824,7 +9770,7 @@ static int sdl_show_combat_screen_ex(sdl_surface *surf,
                     return 1;
                 }
                 int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-                int has_pad = sdl_extract_pad_nav(&cev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
+                int has_pad = realmrun_sdl_input_extract_pad_nav(&cev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
                 if ((cev.type == SDL_KEYDOWN && !cev.key.repeat &&
                      cev.key.keysym.sym != SDLK_LCTRL && cev.key.keysym.sym != SDLK_RCTRL &&
                      cev.key.keysym.sym != SDLK_LSHIFT && cev.key.keysym.sym != SDLK_RSHIFT &&
@@ -10122,6 +10068,7 @@ static void sdl_show_endgame_screen(sdl_surface *surf,
 
         SDL_Event eev;
         while (SDL_PollEvent(&eev)) {
+            if (!realmrun_sdl_input_event_allowed(&eev)) continue;
             if (eev.type == SDL_QUIT) {
                 /* P2-CAMPAIGN-GUI-LOOP: a quit here must reach the episode
                  * reopen decision, not get swallowed by this screen. */
@@ -10130,10 +10077,11 @@ static void sdl_show_endgame_screen(sdl_surface *surf,
                 return;
             }
             /* Ignore accidental buffered keypresses during the first 800 ms */
+            if (realmrun_sdl_input_handle_hotplug(&eev)) continue;
             if (SDL_GetTicks() - open_ms < 800u)
                 continue;
             int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-            int has_pad = sdl_extract_pad_nav(&eev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
+            int has_pad = realmrun_sdl_input_extract_pad_nav(&eev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
             if (eev.type == SDL_MOUSEBUTTONDOWN || eev.type == SDL_FINGERDOWN ||
                 (has_pad && (pa || pb || pst || pbk))) {
                 return;
@@ -10529,9 +10477,10 @@ static void sdl_ai_on_think(void *ctx)
     sdl_ai_check_captures(c);
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
-        sdl_handle_controller_hotplug(&ev);
-        if (ev.type == SDL_FINGERDOWN) g_ai_touch_ff = 1;
         if (ev.type == SDL_FINGERUP) g_ai_touch_ff = 0;
+        if (!realmrun_sdl_input_event_allowed(&ev)) continue;
+        realmrun_sdl_input_handle_hotplug(&ev);
+        if (ev.type == SDL_FINGERDOWN) g_ai_touch_ff = 1;
         if (ev.type == SDL_QUIT) { c->quit_requested = 1; g_ai_touch_ff = 0; }
         if (ev.type == SDL_WINDOWEVENT) {
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST || ev.window.event == SDL_WINDOWEVENT_HIDDEN ||
@@ -10549,13 +10498,14 @@ static void sdl_ai_wait(sdl_ai_battle_ctx *c, int delay_ms)
     do {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            sdl_handle_controller_hotplug(&ev);
+            if (ev.type == SDL_FINGERUP) g_ai_touch_ff = 0;
+            if (!realmrun_sdl_input_event_allowed(&ev)) continue;
+            realmrun_sdl_input_handle_hotplug(&ev);
             if (g_audio_wake_ev && ev.type == g_audio_wake_ev) {
                 if (g_loop_audio) realmrun_sdl_audio_pump(g_loop_audio);
                 continue;
             }
             if (ev.type == SDL_FINGERDOWN) g_ai_touch_ff = 1;
-            if (ev.type == SDL_FINGERUP) g_ai_touch_ff = 0;
             if (ev.type == SDL_WINDOWEVENT &&
                 (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
                  ev.window.event == SDL_WINDOWEVENT_HIDDEN ||
@@ -17568,7 +17518,7 @@ static void sdl_loop_cleanup(const sdl_surface *surf, uint8_t *pixels, realmrun_
     sdl_random_dir_cleanup();
 #endif
     realmrun_ttf_atlas_free(&g_ttf_atlas);
-    sdl_close_all_controllers();
+    realmrun_sdl_input_reset();
     free(pixels);
     free(surf->fb);
     free(surf->scratch);
@@ -17954,6 +17904,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
      * session itself, so the rest of the loop reads the effective opts. */
     realmrun_sdl_loop_opts eff = *user_opts;
     realmrun_sdl_loop_opts *opts = &eff;
+    realmrun_sdl_input_set_mask(opts->preset_input_mask);
     g_active_options_init = 0;
     g_have_last_saved_options = 0;
     g_synced_w3cp_core = -1;
@@ -17986,8 +17937,10 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
 
     SDL_SetHint(SDL_HINT_IME_SHOW_UI, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "realmrun: SDL_Init failed: %s\n", SDL_GetError());
+        realmrun_sdl_input_reset();
         return 1;
     }
     sdl_async_save_init();
@@ -17996,7 +17949,8 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         if (ev != (Uint32)-1) g_audio_wake_ev = ev;
     }
     if (opts->audio && g_audio_wake_ev) realmrun_sdl_audio_set_wake_event(opts->audio, g_audio_wake_ev);
-    sdl_sync_open_controllers();
+    realmrun_sdl_input_init_ctrl_layout(opts->preset_controller);
+    realmrun_sdl_input_sync_controllers();
 
     int win_w = opts->window_w;
     int win_h = opts->window_h;
@@ -18035,6 +17989,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         if (opts && opts->audio) realmrun_sdl_audio_cancel_pending(opts->audio);
         sdl_sfx_preload_shutdown();
         sdl_xbr_mt_shutdown();
+        realmrun_sdl_input_reset();
         SDL_Quit();
         return 1;
     }
@@ -18053,6 +18008,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         if (opts && opts->audio) realmrun_sdl_audio_cancel_pending(opts->audio);
         sdl_sfx_preload_shutdown();
         sdl_xbr_mt_shutdown();
+        realmrun_sdl_input_reset();
         SDL_Quit();
         return 1;
     }
@@ -18074,6 +18030,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         if (opts && opts->audio) realmrun_sdl_audio_cancel_pending(opts->audio);
         sdl_sfx_preload_shutdown();
         sdl_xbr_mt_shutdown();
+        realmrun_sdl_input_reset();
         SDL_Quit();
         return 1;
     }
@@ -18102,6 +18059,7 @@ int realmrun_sdl_loop_run(const realmrun_sdl_loop_opts *user_opts)
         if (opts && opts->audio) realmrun_sdl_audio_cancel_pending(opts->audio);
         sdl_sfx_preload_shutdown();
         sdl_xbr_mt_shutdown();
+        realmrun_sdl_input_reset();
         SDL_Quit();
         return 1;
     }
@@ -18203,10 +18161,10 @@ reopen_episode:
         snprintf(active_scn_dir, sizeof(active_scn_dir), "%s", opts->setup_scenario_dir);
 
     /* Interactive Main Menu (Startup.pcx) + Side Setup (SetupScr.pcx) phase: */
-    if (!opts->session && (opts->setup_scenario_dir || opts->setup_data_dir)) {
+    if (!opts->session && (opts->setup_scenario_dir || sdl_vfs_base(opts))) {
         int started = 0;
         int sp = 0;
-        if (!g_campaign_reopen && opts->setup_data_dir && *opts->setup_data_dir) {
+        if (!g_campaign_reopen && sdl_vfs_base(opts) && *sdl_vfs_base(opts)) {
             menu_scn_dir[0] = '\0';
             sp = sdl_main_menu_phase(&surf, opts, &setup_fs, &setup_seats,
                                      &started, menu_scn_dir, sizeof(menu_scn_dir));
@@ -18286,7 +18244,7 @@ reopen_episode:
             memset(fb->pixels, 0, (size_t)fb->w * (size_t)fb->h);
         }
         realmrun_frontend_session_set_viewport(opts->session, map_view_w, map_view_h);
-        sdl_sync_open_controllers();
+        realmrun_sdl_input_sync_controllers();
     } else {
         fb_placeholder(fb);
         g_pal_gen++;
@@ -18871,6 +18829,7 @@ reopen_episode:
 
             if (got) {
                 do {
+                    if (!realmrun_sdl_input_event_allowed(&ev)) continue;
                     if (g_audio_wake_ev && ev.type == g_audio_wake_ev) {
                         if (opts->audio) realmrun_sdl_audio_pump(opts->audio);
                         continue;
@@ -18926,7 +18885,7 @@ reopen_episode:
                         realmrun_map_scroll_tick(&ms, ev_now, NULL);
                     }
                     int pdx = 0, pdy = 0, pa = 0, pb = 0, px = 0, py = 0, pst = 0, pbk = 0, plb = 0, prb = 0;
-                    int has_pad = sdl_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
+                    int has_pad = realmrun_sdl_input_extract_pad_nav(&ev, &pdx, &pdy, &pa, &pb, &px, &py, &pst, &pbk, &plb, &prb);
 
                     if (disband_idx >= 0) {
                         int is_plain_del = ev.type == SDL_KEYDOWN &&

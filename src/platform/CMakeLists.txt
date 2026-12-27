@@ -3,6 +3,7 @@
 # and its tests never depend on it.
 add_library(realmrun_platform STATIC
     sdl_loop.c
+    sdl_input.c
     sdl_perf.c
     sdl_smooth.c
     sdl_async_save.c
@@ -14,6 +15,9 @@ add_library(realmrun_platform STATIC
 )
 target_include_directories(realmrun_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(realmrun_platform PUBLIC realmrun_core realmrun_ui SDL2::SDL2)
+if(APPLE)
+    target_link_libraries(realmrun_platform PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
 target_compile_options(realmrun_platform PRIVATE -Wall -Wextra)
 realmrun_apply_tune(realmrun_platform)
 # Instrument this lib's objects under ASan/UBSan; the `realmrun` exe that links

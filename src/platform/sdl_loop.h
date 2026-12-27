@@ -22,8 +22,16 @@
 
 #include "../core/codepatch.h"  /* realmrun_codepatch (pure core, no SDL) */
 #include "../core/movie.h"      /* realmrun_movie_backend (cutscene test seam) */
+#include "../core/mapper.h"     /* REALMRUN_MAP_PATH_MAX */
 #include "../core/options.h"    /* realmrun_options (pure core, no SDL) */
 #include "../core/viewport.h"   /* realmrun_fit_mode (pure core, no SDL) */
+
+#define REALMRUN_SDL_INPUT_CONTROLLER (1u << 0)
+#define REALMRUN_SDL_INPUT_TOUCH      (1u << 1)
+#define REALMRUN_SDL_INPUT_MOUSE      (1u << 2)
+#define REALMRUN_SDL_INPUT_KEYBOARD   (1u << 3)
+#define REALMRUN_SDL_INPUT_PEN        (1u << 4)
+#define REALMRUN_SDL_INPUT_JOYSTICK   (1u << 5)
 
 /* Optional playable-session hook (T-M6-05a). NULL (the default) keeps the
  * byte-unchanged scaffold below; non-NULL makes the loop render this session's
@@ -46,6 +54,14 @@ typedef struct {
     int pause_when_hidden;     /* 1 = no redraw while the window is hidden (D-016) */
     realmrun_codepatch codepatch; /* W3CP config when have_codepatch != 0 (12-wire3a) */
     int have_codepatch;        /* 1 when populated by realmrun_sdl_opts_from_preset */
+    int      have_preset;           /* 1 when populated by realmrun_sdl_opts_from_preset */
+    int      preset_music;          /* 1 = music on, 0 = music off (when have_preset) */
+    uint32_t preset_input_mask;     /* REALMRUN_SDL_INPUT_* bitmask; 0 = all inputs enabled */
+    char     preset_data[256];      /* preset data= path */
+    char     preset_overlay[256];   /* preset overlay= path */
+    char     preset_rules[64];      /* preset rules= file name */
+    char     preset_campaigns[64];  /* preset campaigns= filter/selection */
+    char     preset_controller[REALMRUN_MAP_PATH_MAX]; /* preset controller= layout id */
 
     /* Optional playable session (T-M6-05a). NULL => the scaffold placeholder
      * frame; non-NULL => the loop renders this session's map and handles the
@@ -70,6 +86,7 @@ typedef struct {
     /* Game-data attach for the setup-started game (T-M5-05 audit item 2):
      * forwarded into realmrun_frontend_opts (see frontend_session.h). */
     const char *setup_data_dir;
+    const char *setup_overlay_dir;  /* optional mod overlay root for VFS */
     const char *setup_rules_name;
 
     /* Optional audio device (T-M2-04 runtime wiring): borrowed, opened and

@@ -7,24 +7,27 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 option(REALMRUN_SANITIZE "Build with ASan/UBSan" OFF)
 
 # Headers only: never import a pkg-config link target or link a libav library.
-# Cross builds deliberately use the stub rather than host headers/libraries.
+# Windows and cross builds require an explicit header directory.
 option(REALMRUN_HAVE_LIBAV_HEADERS "Enable optional runtime libav backend when headers exist" ON)
 set(REALMRUN_LIBAV_INCLUDE_DIR "" CACHE PATH "Directory containing libavformat, libavcodec and libavutil headers")
 set(REALMRUN_MOVIE_LIBAV OFF)
-if(REALMRUN_HAVE_LIBAV_HEADERS AND NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND AND NOT REALMRUN_LIBAV_INCLUDE_DIR)
-        pkg_check_modules(MOVIE_LIBAV QUIET libavformat libavcodec libavutil)
-    endif()
+if(REALMRUN_HAVE_LIBAV_HEADERS AND
+   (REALMRUN_LIBAV_INCLUDE_DIR OR (NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)))
     if(REALMRUN_LIBAV_INCLUDE_DIR)
         set(REALMRUN_LIBAV_HEADER_PATH ${REALMRUN_LIBAV_INCLUDE_DIR})
+        set(MOVIE_LIBAV_INCLUDE_DIRS "")
     else()
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(MOVIE_LIBAV QUIET libavformat libavcodec libavutil)
+        endif()
         find_path(REALMRUN_LIBAV_HEADER_PATH libavformat/avformat.h
             HINTS ${MOVIE_LIBAV_INCLUDE_DIRS})
     endif()
     if(REALMRUN_LIBAV_HEADER_PATH)
         include(CheckCSourceCompiles)
         set(CMAKE_REQUIRED_INCLUDES ${REALMRUN_LIBAV_HEADER_PATH} ${MOVIE_LIBAV_INCLUDE_DIRS})
+        unset(REALMRUN_LIBAV_HEADERS_WORK CACHE)
         check_c_source_compiles("#include <libavformat/avformat.h>
             #include <libavcodec/avcodec.h>
             #include <libavutil/version.h>
@@ -36,14 +39,7 @@ if(REALMRUN_HAVE_LIBAV_HEADERS AND NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
         endif()
     endif()
 endif()
-if(WIN32 AND REALMRUN_LIBAV_INCLUDE_DIR)
-    message(WARNING "REALMRUN_LIBAV_INCLUDE_DIR is ignored on Win32 because the runtime libav backend is unavailable")
-endif()
-if(WIN32 AND REALMRUN_HAVE_LIBAV_HEADERS)
-    message(STATUS "Movie runtime libav backend: OFF (Win32 runtime dlopen backend not implemented; using stub)")
-else()
-    message(STATUS "Movie runtime libav backend: ${REALMRUN_MOVIE_LIBAV} (no libav link dependency)")
-endif()
+message(STATUS "Movie runtime libav backend: ${REALMRUN_MOVIE_LIBAV} (no libav link dependency)")
 
 # Optional Cortex-A35 tuning for the D-019 reference board (Khadas VIM1S).
 # OFF by default so the generic aarch64 (and every other) build stays portable;

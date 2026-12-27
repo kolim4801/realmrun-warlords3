@@ -221,6 +221,16 @@ static void test_codepatch_and_sdl_opts(void)
     CHECK(opts.logical_w == 640 && opts.logical_h == 480);
     CHECK(opts.fit == REALMRUN_FIT_NEAREST);
     CHECK(opts.pause_when_hidden == 1);
+    CHECK(opts.have_preset == 1);
+    CHECK(opts.preset_music == 1);
+    CHECK(opts.preset_input_mask == (REALMRUN_SDL_INPUT_CONTROLLER |
+          REALMRUN_SDL_INPUT_TOUCH | REALMRUN_SDL_INPUT_MOUSE |
+          REALMRUN_SDL_INPUT_KEYBOARD));
+    CHECK(strcmp(opts.preset_data, "base") == 0);
+    CHECK(strcmp(opts.preset_overlay, "frontier") == 0);
+    CHECK(strcmp(opts.preset_rules, "Frontier.rul") == 0);
+    CHECK(strcmp(opts.preset_campaigns, "all") == 0);
+    CHECK(strcmp(opts.preset_controller, "claw-default") == 0);
 
     /* Custom preset file with per-group overrides forwarded into opts.codepatch. */
     const char *tmp_path = "test_preset_apply_tmp.toml";
@@ -230,7 +240,14 @@ static void test_codepatch_and_sdl_opts(void)
         const char *content =
             "codepatch_fixes = on\n"
             "codepatch.production-time = on\n"
-            "codepatch.diplomacy-mod = off\n";
+            "codepatch.diplomacy-mod = off\n"
+            "music = off\n"
+            "input = [\"touch\", \"keyboard\"]\n"
+            "data = \"/tmp/d\"\n"
+            "overlay = \"/tmp/o\"\n"
+            "rules = \"Custom.rul\"\n"
+            "campaigns = \"drakdum\"\n"
+            "controller = \"custom-pad\"\n";
         fwrite(content, 1, strlen(content), f);
         fclose(f);
 
@@ -240,6 +257,15 @@ static void test_codepatch_and_sdl_opts(void)
         CHECK(opts.codepatch.master == 1);
         CHECK(realmrun_codepatch_enabled(&opts.codepatch, REALMRUN_CODEPATCH_F20) == 1);
         CHECK(realmrun_codepatch_enabled(&opts.codepatch, REALMRUN_CODEPATCH_F03) == 0);
+        CHECK(opts.have_preset == 1);
+        CHECK(opts.preset_music == 0);
+        CHECK(opts.preset_input_mask == (REALMRUN_SDL_INPUT_TOUCH |
+              REALMRUN_SDL_INPUT_KEYBOARD));
+        CHECK(strcmp(opts.preset_data, "/tmp/d") == 0);
+        CHECK(strcmp(opts.preset_overlay, "/tmp/o") == 0);
+        CHECK(strcmp(opts.preset_rules, "Custom.rul") == 0);
+        CHECK(strcmp(opts.preset_campaigns, "drakdum") == 0);
+        CHECK(strcmp(opts.preset_controller, "custom-pad") == 0);
         remove(tmp_path);
     }
 

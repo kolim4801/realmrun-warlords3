@@ -76,6 +76,7 @@ typedef struct {
      * neutrals, F-05/F-06/F-07 spells, F-20 build turns) run on the user's own
      * data. Missing files degrade to the neutral placeholders (gamedata.h). */
     const char *data_dir;
+    const char *overlay_dir;    /* optional VFS overlay root; NULL = no overlay */
     const char *rules_name;
     /* Optional initial codepatch configuration for a new game (12-wire3a).
      * When NULL, realmrun_frontend_session_open initialises fs->codepatch from
@@ -96,6 +97,7 @@ typedef struct {
      * already carries its applied layer (RRGS v8) and never re-applies (a
      * second apply would double-grant rewards + movement). NULL => no carry. */
     const struct realmrun_campaign_carry *campaign_carry;
+    int skip_opening_ai; /* 1 => defer opening AI turns (e.g. before .SAV import) */
 } realmrun_frontend_opts;
 
 #define REALMRUN_FRONTEND_MAX_GROUND_ITEMS 64
@@ -281,6 +283,8 @@ typedef struct realmrun_frontend_session {
     int16_t              sfx_y[REALMRUN_SFX_COUNT];
 
     int      opened;                   /* 1 once _open succeeded */
+    int      loaded_from_save; /* 1 when opened via opts->load_path */
+    int      sav_imported; /* 1 once realmrun_sav_import_to_session_ex succeeded */
     char scenario_name[64];          /* retained for save slot metadata */
 } realmrun_frontend_session;
 

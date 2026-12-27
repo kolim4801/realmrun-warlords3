@@ -19,7 +19,7 @@ static realmrun_err next_frame(void *decoder, realmrun_movie_frame *frame, int *
 static void close_movie(void *decoder) { (void)decoder; }
 #else
 
-#include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <libavformat/avformat.h>
@@ -29,11 +29,67 @@ static void close_movie(void *decoder) { (void)decoder; }
 
 #define STR_INNER(x) #x
 #define STR(x) STR_INNER(x)
+#ifdef _WIN32
+#include <windows.h>
+#define LIBAV_HANDLE HMODULE
+typedef FARPROC libav_symbol;
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+#define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+#define get_sym(handle, name) GetProcAddress(handle, name)
+#define close_lib(handle) FreeLibrary(handle)
+#define SONAME(lib, major) lib "-" STR(major) ".dll"
+#define LIBAV_PATH_SEP "\\"
+#else
+#include <dlfcn.h>
+#define LIBAV_HANDLE void *
+typedef void *libav_symbol;
+#define get_sym(handle, name) dlsym(handle, name)
+#define close_lib(handle) dlclose(handle)
+#define LIBAV_PATH_SEP "/"
 #ifdef __APPLE__
 #define SONAME(lib, major) "lib" lib "." STR(major) ".dylib"
 #else
 #define SONAME(lib, major) "lib" lib ".so." STR(major)
 #endif
+#endif
+
+static LIBAV_HANDLE open_libav_soname(const char *dir, const char *soname)
+{
+    const char *name = soname;
+    char path[4096];
+    size_t len = strlen(dir);
+    if (len) {
+        char last = dir[len - 1];
+        const char *sep = last == '/' || last == LIBAV_PATH_SEP[0] ? "" : LIBAV_PATH_SEP;
+        int n = snprintf(path, sizeof path, "%s%s%s", dir, sep, soname);
+        if (n < 0 || (size_t)n >= sizeof path) return NULL;
+        name = path;
+    }
+#ifdef _WIN32
+    char full[4096];
+    if (len) {
+        DWORD n = GetFullPathNameA(path, (DWORD)sizeof(full), full, NULL);
+        if (n == 0 || n >= sizeof(full)) return NULL;
+        name = full;
+    }
+    LIBAV_HANDLE handle = LoadLibraryExA(name, NULL, len ?
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS :
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+    LIBAV_HANDLE handle = dlopen(name, RTLD_NOW | (len ? RTLD_GLOBAL : RTLD_LOCAL));
+#endif
+    return handle;
+}
 
 /* Only public API symbols, resolved at runtime. No direct libav calls. */
 #define FORMAT_API(X) \
@@ -64,7 +120,10 @@ static void close_movie(void *decoder) { (void)decoder; }
     X(void, av_dict_free, (AVDictionary **))
 
 typedef struct {
-    void *format, *codec, *util;
+    LIBAV_HANDLE format;
+    LIBAV_HANDLE codec;
+    LIBAV_HANDLE swresample;
+    LIBAV_HANDLE util;
 #define DECL(ret, name, args) ret (*name) args;
     FORMAT_API(DECL)
     CODEC_API(DECL)
@@ -74,45 +133,67 @@ typedef struct {
 
 static void unload(libav_api *a)
 {
-    if (a->format) dlclose(a->format);
-    if (a->codec) dlclose(a->codec);
-    if (a->util) dlclose(a->util);
+    if (a->format) close_lib(a->format);
+    if (a->codec) close_lib(a->codec);
+    if (a->swresample) close_lib(a->swresample);
+    if (a->util) close_lib(a->util);
     memset(a, 0, sizeof *a);
 }
 
 static int load(libav_api *a)
 {
     memset(a, 0, sizeof *a);
-    a->util = dlopen(SONAME("avutil", LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    a->codec = dlopen(SONAME("avcodec", LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    a->format = dlopen(SONAME("avformat", LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    if (!a->util || !a->codec || !a->format) goto missing;
+    const char *dir = getenv("REALMRUN_LIBAV_DIR");
+    const char *dirs[] = {dir && *dir ? dir : NULL, "",
+#ifdef __APPLE__
+        "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib",
+#endif
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i) {
+        if (!dirs[i]) continue;
+        a->util = open_libav_soname(dirs[i], SONAME("avutil", LIBAVUTIL_VERSION_MAJOR));
+        a->codec = open_libav_soname(dirs[i], SONAME("avcodec", LIBAVCODEC_VERSION_MAJOR));
+        if (!a->codec && dirs[i][0] != '\0') {
+            const char *names[] = {SONAME("swresample", 6), SONAME("swresample", 5),
+                                   SONAME("swresample", 4), SONAME("swresample", 3)};
+            for (size_t j = 0; j < sizeof names / sizeof names[0] && !a->codec; ++j) {
+                a->swresample = open_libav_soname(dirs[i], names[j]);
+                if (!a->swresample) continue;
+                a->codec = open_libav_soname(dirs[i], SONAME("avcodec", LIBAVCODEC_VERSION_MAJOR));
+                if (!a->codec) {
+                    close_lib(a->swresample);
+                    a->swresample = NULL;
+                }
+            }
+        }
+        a->format = open_libav_soname(dirs[i], SONAME("avformat", LIBAVFORMAT_VERSION_MAJOR));
+        if (!a->util || !a->codec || !a->format) goto missing;
 #define RESOLVE(handle, name) do { \
-        void *symbol = dlsym(a->handle, #name); \
-        if (!symbol) goto missing; \
-        _Static_assert(sizeof symbol == sizeof a->name, "POSIX function pointers"); \
-        memcpy(&a->name, &symbol, sizeof symbol); \
-    } while (0);
+            libav_symbol symbol = get_sym(a->handle, #name); \
+            if (!symbol) goto missing; \
+            _Static_assert(sizeof symbol == sizeof a->name, "libav symbol size mismatch"); \
+            memcpy(&a->name, &symbol, sizeof symbol); \
+        } while (0);
 #define FORMAT(ret, name, args) RESOLVE(format, name)
 #define CODEC(ret, name, args) RESOLVE(codec, name)
 #define UTIL(ret, name, args) RESOLVE(util, name)
-    FORMAT_API(FORMAT)
-    CODEC_API(CODEC)
-    UTIL_API(UTIL)
+        FORMAT_API(FORMAT)
+        CODEC_API(CODEC)
+        UTIL_API(UTIL)
 #undef UTIL
 #undef CODEC
 #undef FORMAT
 #undef RESOLVE
-    if ((a->avformat_version() >> 16) != LIBAVFORMAT_VERSION_MAJOR ||
-        (a->avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
-        (a->avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR) goto missing;
-    const AVCodec *video = a->avcodec_find_decoder_by_name("smackvid");
-    const AVCodec *audio = a->avcodec_find_decoder_by_name("smackaud");
-    if (!a->av_find_input_format("smk") || !video || !audio ||
-        video->id != AV_CODEC_ID_SMACKVIDEO || audio->id != AV_CODEC_ID_SMACKAUDIO) goto missing;
-    return 1;
-missing:
-    unload(a);
+        if ((a->avformat_version() >> 16) != LIBAVFORMAT_VERSION_MAJOR ||
+            (a->avcodec_version() >> 16) != LIBAVCODEC_VERSION_MAJOR ||
+            (a->avutil_version() >> 16) != LIBAVUTIL_VERSION_MAJOR) goto missing;
+        const AVCodec *video = a->avcodec_find_decoder_by_name("smackvid");
+        if (!a->av_find_input_format("smk") || !video ||
+            video->id != AV_CODEC_ID_SMACKVIDEO) goto missing;
+        return 1;
+    missing:
+        unload(a);
+    }
     return 0;
 }
 
@@ -168,12 +249,14 @@ static void close_movie(void *decoder)
     free(d);
 }
 
-static uint32_t frame_duration(movie_decoder *d)
+static uint32_t frame_duration(movie_decoder *d, int64_t frame_ticks)
 {
     AVRational tb = d->time_base;
     if (tb.num <= 0 || tb.den <= 0) return 1;
     /* Carry fractional milliseconds rather than drifting at e.g. 15 fps. */
-    uint64_t ticks = (uint64_t)tb.num * 1000 + d->clock_remainder;
+    int64_t dur = frame_ticks > 0 ? frame_ticks : 1;
+    if (dur > 1000000) dur = 1000000;
+    uint64_t ticks = (uint64_t)tb.num * (uint64_t)dur * 1000 + d->clock_remainder;
     uint64_t ms = ticks / (unsigned)tb.den;
     d->clock_remainder = ticks % (unsigned)tb.den;
     return ms > UINT32_MAX ? UINT32_MAX : ms ? (uint32_t)ms : 1;
@@ -190,8 +273,19 @@ static realmrun_err emit_video(movie_decoder *d, const AVFrame *f, realmrun_movi
     else return REALMRUN_E_UNSUPPORTED;
     size_t row = (size_t)f->width * bpp;
     if (f->linesize[0] < (int)row) return REALMRUN_E_INVALID;
-    for (int y = 0; y < f->height; ++y)
-        memcpy(d->pixels + y * row, f->data[0] + (size_t)y * f->linesize[0], row);
+    AVRational sar = f->sample_aspect_ratio;
+    if (sar.num <= 0 || sar.den <= 0)
+        sar = d->format->streams[d->video_index]->sample_aspect_ratio;
+    int doubled = sar.num > 0 && sar.den == (int64_t)sar.num * 2 &&
+                  f->height * 2 <= (int)REALMRUN_MOVIE_H;
+    unsigned height = (unsigned)(doubled ? f->height * 2 : f->height);
+    for (int y = 0; y < f->height; ++y) {
+        size_t out_y = (size_t)(doubled ? y * 2 : y);
+        uint8_t *dst = d->pixels + out_y * row;
+        const uint8_t *src = f->data[0] + (size_t)y * f->linesize[0];
+        memcpy(dst, src, row);
+        if (doubled) memcpy(dst + row, src, row);
+    }
     if (bpp == 1) {
         if (!f->data[1]) return REALMRUN_E_INVALID;
         for (unsigned i = 0; i < 256; ++i) {
@@ -203,8 +297,13 @@ static realmrun_err emit_video(movie_decoder *d, const AVFrame *f, realmrun_movi
             d->palette[i*3+2] = (uint8_t)color;
         }
     }
-    *out = (realmrun_movie_frame){d->pixels, row * (size_t)f->height, row,
-        (unsigned)f->width, (unsigned)f->height, fmt, d->palette, frame_duration(d)};
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+    int64_t frame_ticks = f->duration;
+#else
+    int64_t frame_ticks = f->pkt_duration;
+#endif
+    *out = (realmrun_movie_frame){d->pixels, row * height, row,
+        (unsigned)f->width, height, fmt, d->palette, frame_duration(d, frame_ticks)};
     return REALMRUN_OK;
 }
 
@@ -237,6 +336,7 @@ static realmrun_err emit_audio(movie_decoder *d, const AVFrame *f,
 static AVCodecContext *open_codec(movie_decoder *d, const char *name, int stream, realmrun_err *e)
 {
     const AVCodec *codec = d->a.avcodec_find_decoder_by_name(name);
+    if (!codec) { *e = REALMRUN_E_UNSUPPORTED; return NULL; }
     AVCodecContext *ctx = d->a.avcodec_alloc_context3(codec);
     if (!ctx) { *e = REALMRUN_E_NOMEM; return NULL; }
     if (d->a.avcodec_parameters_to_context(ctx, d->format->streams[stream]->codecpar) < 0) {
@@ -283,10 +383,24 @@ static realmrun_err open_movie(void *user, const char *path, void **out)
             if (d->video_index >= 0 || p->width <= 0 || p->height <= 0 ||
                 p->width > (int)REALMRUN_MOVIE_W || p->height > (int)REALMRUN_MOVIE_H) goto done;
             d->video_index = (int)i;
-        } else if (p->codec_id == AV_CODEC_ID_SMACKAUDIO && p->codec_type == AVMEDIA_TYPE_AUDIO) {
-            if (p->sample_rate <= 0 || p->sample_rate > 192000 ||
-                p->ch_layout.nb_channels < 1 || p->ch_layout.nb_channels > 2) goto done;
-            if (d->audio_index < 0) d->audio_index = (int)i;
+        } else if (p->codec_type == AVMEDIA_TYPE_AUDIO) {
+            const char *audio_decoder;
+            if (d->audio_index >= 0 || p->sample_rate <= 0 || p->sample_rate > 192000 ||
+                p->ch_layout.nb_channels < 1 || p->ch_layout.nb_channels > 2) continue;
+            switch (p->codec_id) {
+                case AV_CODEC_ID_SMACKAUDIO: audio_decoder = "smackaud"; break;
+                case AV_CODEC_ID_PCM_U8: audio_decoder = "pcm_u8"; break;
+                case AV_CODEC_ID_PCM_S16LE: audio_decoder = "pcm_s16le"; break;
+                default: continue;
+            }
+            realmrun_err ae = REALMRUN_OK;
+            d->audio_codec = open_codec(d, audio_decoder, (int)i, &ae);
+            if (d->audio_codec) {
+                d->audio_index = (int)i;
+            } else if (ae == REALMRUN_E_NOMEM) {
+                e = REALMRUN_E_NOMEM;
+                goto done;
+            }
         } else { e = REALMRUN_E_UNSUPPORTED; goto done; }
     }
     if (d->video_index < 0) goto done;
@@ -295,10 +409,6 @@ static realmrun_err open_movie(void *user, const char *path, void **out)
 
     d->video_codec = open_codec(d, "smackvid", d->video_index, &e);
     if (!d->video_codec) goto done;
-    if (d->audio_index >= 0) {
-        d->audio_codec = open_codec(d, "smackaud", d->audio_index, &e);
-        if (!d->audio_codec) goto done;
-    }
 
     /* One reusable packet and frame for the whole stream (see header comment). */
     d->packet = d->a.av_packet_alloc();

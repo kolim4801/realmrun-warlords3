@@ -23,7 +23,7 @@
 #include <vector>
 
 #ifndef WARLORDS3_SETUP_VERSION
-#define WARLORDS3_SETUP_VERSION "1.11.0"
+#define WARLORDS3_SETUP_VERSION "1.11.1"
 #endif
 
 static const uint64_t FONT8X8[95] = {

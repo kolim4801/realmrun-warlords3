@@ -58,11 +58,7 @@ static int read_whole_file(const char *path, char **out_data, size_t *out_len)
     return 0;
 }
 
-/* Log the effective preset once at startup. The keys the front-end cannot act on
- * yet are reported here, never as errors: music/input are mapped but their
- * runtime wiring (sdl_audio, input routing) waits on the front-end's audio
- * pipeline / gameplay input; data/overlay/rules/campaigns/controller are carried
- * for the engine/data-mount wiring. */
+/* Log the effective preset once at startup. */
 static void log_preset(const char *path, const realmrun_frontend_config *fe)
 {
     fprintf(stderr, "realmrun: preset '%s': %dx%d %s scaling, pause_when_hidden=%s, codepatch_fixes=%s\n",
@@ -71,7 +67,7 @@ static void log_preset(const char *path, const realmrun_frontend_config *fe)
             fe->pause_when_hidden ? "on" : "off",
             fe->codepatch.master ? "on" : "off");
 
-    fprintf(stderr, "realmrun: preset (not wired yet): music=%s input=",
+    fprintf(stderr, "realmrun: preset config: music=%s input=",
             fe->music ? "on" : "off");
     int first = 1;
     for (int c = 0; c < REALMRUN_INPUT_CLASS_COUNT; c++) {
@@ -80,13 +76,21 @@ static void log_preset(const char *path, const realmrun_frontend_config *fe)
                 realmrun_input_class_name((realmrun_input_class)c));
         first = 0;
     }
-    if (first) fprintf(stderr, "(none)");
+    if (first) fprintf(stderr, "(all)");
     fprintf(stderr, " data='%s' overlay='%s' rules='%s' campaigns='%s' controller='%s'\n",
             fe->data, fe->overlay, fe->rules, fe->campaigns, fe->controller);
 }
 
 int realmrun_sdl_opts_from_preset(const char *path, realmrun_sdl_loop_opts *opts)
 {
+    static const uint32_t input_bits[REALMRUN_INPUT_CLASS_COUNT] = {
+        [REALMRUN_INPUT_CONTROLLER] = REALMRUN_SDL_INPUT_CONTROLLER,
+        [REALMRUN_INPUT_TOUCH]      = REALMRUN_SDL_INPUT_TOUCH,
+        [REALMRUN_INPUT_MOUSE]      = REALMRUN_SDL_INPUT_MOUSE,
+        [REALMRUN_INPUT_KEYBOARD]   = REALMRUN_SDL_INPUT_KEYBOARD,
+        [REALMRUN_INPUT_PEN]        = REALMRUN_SDL_INPUT_PEN,
+        [REALMRUN_INPUT_JOYSTICK]   = REALMRUN_SDL_INPUT_JOYSTICK,
+    };
     if (!path || !opts) return 1;
 
     char *data = NULL;
@@ -125,5 +129,17 @@ int realmrun_sdl_opts_from_preset(const char *path, realmrun_sdl_loop_opts *opts
     opts->pause_when_hidden = fe.pause_when_hidden;
     opts->codepatch = fe.codepatch;
     opts->have_codepatch = 1;
+    opts->have_preset = 1;
+    opts->preset_music = fe.music ? 1 : 0;
+    opts->preset_input_mask = 0;
+    for (int c = 0; c < REALMRUN_INPUT_CLASS_COUNT; c++) {
+        if (realmrun_input_is_selected(&fe.input, (realmrun_input_class)c))
+            opts->preset_input_mask |= input_bits[c];
+    }
+    snprintf(opts->preset_data, sizeof(opts->preset_data), "%s", fe.data);
+    snprintf(opts->preset_overlay, sizeof(opts->preset_overlay), "%s", fe.overlay);
+    snprintf(opts->preset_rules, sizeof(opts->preset_rules), "%s", fe.rules);
+    snprintf(opts->preset_campaigns, sizeof(opts->preset_campaigns), "%s", fe.campaigns);
+    snprintf(opts->preset_controller, sizeof(opts->preset_controller), "%s", fe.controller);
     return 0;
 }

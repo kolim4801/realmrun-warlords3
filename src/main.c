@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "core/editor.h"
 #include "core/error.h"
@@ -25,7 +26,7 @@
 #include "platform/sdl_loop.h"
 #include "platform/sdl_preset.h"
 
-#define REALMRUN_VERSION "1.11.0"
+#define REALMRUN_VERSION "1.11.1"
 
 static realmrun_slot_control cli_ai_slot_ctrl(int ai_difficulty)
 {
@@ -54,14 +55,24 @@ static int cli_find_dir_ci(const char *parent, const char *name, char *out, size
     return 0;
 }
 
-static int cli_find_sav_scenario(const char *data_dir, const char *tag,
+static int cli_scn_dir_complete(const char *dir)
+{
+    char path[1024];
+    return cli_find_dir_ci(dir, "MAP.DAT", path, sizeof(path)) &&
+           cli_find_dir_ci(dir, "SIDES.DAT", path, sizeof(path));
+}
+
+static int cli_find_sav_scenario(const char *overlay_dir, const char *data_dir, const char *tag,
                                  char *out, size_t cap)
 {
     if (!tag || !*tag || !out || cap == 0) return 0;
     char root[512];
-    if (data_dir && *data_dir) {
+    const char *dirs[] = { overlay_dir, data_dir };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        data_dir = dirs[i];
+        if (!data_dir || !*data_dir) continue;
         if (cli_find_dir_ci(data_dir, "SCENARIO", root, sizeof(root)) &&
-            cli_find_dir_ci(root, tag, out, cap))
+            cli_find_dir_ci(root, tag, out, cap) && cli_scn_dir_complete(out))
             return 1;
         if (cli_find_dir_ci(data_dir, "CAMPAIGN", root, sizeof(root))) {
             DIR *d = opendir(root);
@@ -72,7 +83,7 @@ static int cli_find_sav_scenario(const char *data_dir, const char *tag,
                     char sub[768];
                     int n = snprintf(sub, sizeof(sub), "%s/%s", root, de->d_name);
                     if (n > 0 && (size_t)n < sizeof(sub) &&
-                        cli_find_dir_ci(sub, tag, out, cap)) {
+                        cli_find_dir_ci(sub, tag, out, cap) && cli_scn_dir_complete(out)) {
                         closedir(d);
                         return 1;
                     }
@@ -82,7 +93,7 @@ static int cli_find_sav_scenario(const char *data_dir, const char *tag,
         }
     }
     if (realmrun_editor_user_scenarios_dir(root, sizeof(root)) &&
-        cli_find_dir_ci(root, tag, out, cap))
+        cli_find_dir_ci(root, tag, out, cap) && cli_scn_dir_complete(out))
         return 1;
     return 0;
 }
@@ -111,16 +122,45 @@ static int run_probe(int argc, char **argv)
     return 0;
 }
 
-static const char *cli_pick_rules_name(const char *data_dir, const char *cli_rules,
-                                       int ruleset_profile)
+static int cli_resolve_preset_dir(const char *preset_path, const char *val,
+                                  char *out, size_t cap)
+{
+    struct stat st;
+    const char *slash = strrchr(preset_path, '/');
+#ifdef _WIN32
+    const char *backslash = strrchr(preset_path, '\\');
+    if (backslash && (!slash || backslash > slash))
+        slash = backslash;
+    if (val[0] == '\\' ||
+        (((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) &&
+         val[1] == ':'))
+        slash = NULL;
+#endif
+    if (val[0] == '/' || !slash) {
+        int n = snprintf(out, cap, "%s", val);
+        return n > 0 && (size_t)n < cap && stat(out, &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    size_t prefix_len = (size_t)(slash - preset_path) + 1;
+    if (prefix_len >= cap)
+        return 0;
+    memcpy(out, preset_path, prefix_len);
+    int n = snprintf(out + prefix_len, cap - prefix_len, "%s", val);
+    return n > 0 && (size_t)n < cap - prefix_len &&
+           stat(out, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static const char *cli_pick_rules_name(const char *data_dir, const char *overlay_dir,
+                                       const char *cli_rules, int ruleset_profile)
 {
     if (cli_rules && *cli_rules)
         return cli_rules;
-    if (!data_dir || !*data_dir)
+    if ((!data_dir || !*data_dir) && (!overlay_dir || !*overlay_dir))
         return NULL;
     if (ruleset_profile == REALMRUN_RULESET_FRONTIER) {
         realmrun_vfs *vfs = NULL;
-        if (realmrun_vfs_open(&vfs, data_dir, NULL, NULL) == REALMRUN_OK) {
+        const char *base = (data_dir && *data_dir) ? data_dir : overlay_dir;
+        const char *ovl = (data_dir && *data_dir && overlay_dir && *overlay_dir) ? overlay_dir : NULL;
+        if (realmrun_vfs_open(&vfs, base, ovl, NULL) == REALMRUN_OK) {
             char path[4096];
             int found = realmrun_vfs_resolve(vfs, "Frontier.rul", path, sizeof(path)) == REALMRUN_OK;
             realmrun_vfs_close(vfs);
@@ -131,11 +171,12 @@ static const char *cli_pick_rules_name(const char *data_dir, const char *cli_rul
     return "Default.rul";
 }
 
-static int cli_validate_data_dir_or_alert(const char *data_dir, int main_menu)
+static int cli_validate_data_dir_or_alert(const char *data_dir, const char *overlay_dir,
+                                          int main_menu)
 {
     static const char *const files[] = { "Default.rul", "War3.RES", "terrain/data/plains0.pcx" };
     realmrun_vfs *vfs = NULL;
-    int opened = realmrun_vfs_open(&vfs, data_dir, NULL, NULL) == REALMRUN_OK;
+    int opened = realmrun_vfs_open(&vfs, data_dir, overlay_dir, NULL) == REALMRUN_OK;
     int missing[3];
     char path[4096];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
@@ -180,6 +221,7 @@ int main(int argc, char **argv)
     int no_music = 0;                /* --no-music: SFX only, no CD track (P0-WIRE-SFX) */
     int music_track = 0;             /* --music N: start looping CD track N */
     const char *data_dir = NULL;     /* --data DIR: VFS root for MUSIC + game-data records */
+    const char *overlay_dir = NULL;
     const char *rules_name = NULL;   /* --rules FILE: rules file inside --data (audit item 2) */
     const char *movie_path = NULL;   /* --movie FILE: Smacker intro/briefing (T-M2-05) */
     const char *import_sav_path = NULL; /* --import-sav FILE: clean-room .SAV inspector/importer */
@@ -382,6 +424,102 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Resolve the preset data root before scenario lookup or autodetection. */
+    char resolved_preset_data[4096];
+    if (preset_path) {
+        if (realmrun_sdl_opts_from_preset(preset_path, &opts) != 0)
+            return 1;
+        opts.codepatch_cli_override = 1;
+        if (!opts.preset_music && music_track == 0)
+            no_music = 1;
+        if (!rules_name && opts.preset_rules[0])
+            rules_name = opts.preset_rules;
+        if (!data_dir && opts.preset_data[0]) {
+            if (cli_resolve_preset_dir(preset_path, opts.preset_data,
+                                       resolved_preset_data, sizeof(resolved_preset_data))) {
+                data_dir = resolved_preset_data;
+            } else {
+                fprintf(stderr, "realmrun: preset data='%s' is not an existing directory; "
+                        "pass --data DIR to override\n", opts.preset_data);
+            }
+        }
+    }
+
+    char resolved_preset_overlay[4096];
+    if (opts.have_preset && opts.preset_overlay[0] && !overlay_dir &&
+        cli_resolve_preset_dir(preset_path, opts.preset_overlay,
+                               resolved_preset_overlay, sizeof(resolved_preset_overlay)))
+        overlay_dir = resolved_preset_overlay;
+
+    /* Auto-detect game data root from <scenario_dir>/../.. when --data is omitted. */
+    char auto_data_dir[1024];
+    const char *probe_scn = scenario_dir ? scenario_dir : opts.editor_dir;
+    if (!data_dir && probe_scn) {
+        snprintf(auto_data_dir, sizeof(auto_data_dir), "%.900s/../..", probe_scn);
+        realmrun_vfs *probe_vfs = NULL;
+        const char *probe_ovl = overlay_dir;
+        if (!probe_ovl && opts.have_preset && opts.preset_overlay[0] &&
+            opts.preset_overlay[0] != '/'
+#ifdef _WIN32
+            && opts.preset_overlay[0] != '\\' &&
+            !(((opts.preset_overlay[0] >= 'A' && opts.preset_overlay[0] <= 'Z') ||
+               (opts.preset_overlay[0] >= 'a' && opts.preset_overlay[0] <= 'z')) &&
+              opts.preset_overlay[1] == ':')
+#endif
+        ) {
+            struct stat ost;
+            int n = snprintf(resolved_preset_overlay, sizeof(resolved_preset_overlay),
+                             "%s/%s", auto_data_dir, opts.preset_overlay);
+            if (n > 0 && (size_t)n < sizeof(resolved_preset_overlay) &&
+                stat(resolved_preset_overlay, &ost) == 0 && S_ISDIR(ost.st_mode))
+                probe_ovl = resolved_preset_overlay;
+        }
+        struct stat st;
+        if (stat(auto_data_dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+            realmrun_vfs_open(&probe_vfs, auto_data_dir, probe_ovl, NULL) == REALMRUN_OK && probe_vfs) {
+            unsigned char *tmp = NULL;
+            size_t tmp_len = 0;
+            if (realmrun_vfs_read_file(probe_vfs, "terrain/data/plains0.pcx", &tmp, &tmp_len) == REALMRUN_OK) {
+                free(tmp);
+                data_dir = auto_data_dir;
+                if (!overlay_dir && probe_ovl)
+                    overlay_dir = resolved_preset_overlay;
+            }
+            realmrun_vfs_close(probe_vfs);
+        }
+    }
+
+    if (opts.have_preset && opts.preset_overlay[0] && !overlay_dir) {
+        int overlay_found = 0;
+        if (data_dir && *data_dir && opts.preset_overlay[0] != '/'
+#ifdef _WIN32
+            && opts.preset_overlay[0] != '\\' &&
+            !(((opts.preset_overlay[0] >= 'A' && opts.preset_overlay[0] <= 'Z') ||
+               (opts.preset_overlay[0] >= 'a' && opts.preset_overlay[0] <= 'z')) &&
+              opts.preset_overlay[1] == ':')
+#endif
+        ) {
+            struct stat st;
+            int n = snprintf(resolved_preset_overlay, sizeof(resolved_preset_overlay),
+                             "%s/%s", data_dir, opts.preset_overlay);
+            if (n > 0 && (size_t)n < sizeof(resolved_preset_overlay) &&
+                stat(resolved_preset_overlay, &st) == 0 && S_ISDIR(st.st_mode))
+            {
+                overlay_dir = resolved_preset_overlay;
+                overlay_found = 1;
+            }
+        }
+        if (!overlay_found)
+            fprintf(stderr, "realmrun: warning: preset overlay '%s' not found; continuing without overlay\n",
+                    opts.preset_overlay);
+    }
+    opts.setup_overlay_dir = overlay_dir;
+
+    if (import_sav_path && load_path) {
+        fprintf(stderr, "realmrun: --import-sav cannot be combined with --load\n");
+        return 1;
+    }
+
     if (import_sav_path) {
         realmrun_err se = realmrun_sav_inspect_file(import_sav_path, &import_sav_info);
         if (se != REALMRUN_OK) {
@@ -390,26 +528,47 @@ int main(int argc, char **argv)
             return 1;
         }
         have_import_sav = 1;
-        if (!scenario_dir && !data_dir) {
+        if (!scenario_dir && !data_dir && !overlay_dir) {
             printf("Title: %s (%s)\nScenario: %s (%ux%u)\nCities: %u\n",
                    import_sav_info.title, import_sav_info.filename,
                    import_sav_info.scenario_tag[0] ? import_sav_info.scenario_tag : "(unknown)",
                    (unsigned)import_sav_info.map_w, (unsigned)import_sav_info.map_h,
                    (unsigned)import_sav_info.city_count);
-            for (int s = 0; s < REALMRUN_SAV_MAX_SIDES; s++) {
+            if (import_sav_info.layout_ambiguous)
+                puts("Note: side-table layout is ambiguous (7 empires + Neutral vs 8 empires with blank slot 0 + Neutral); pass --scenario or --data to disambiguate.");
+            if (import_sav_info.layout_ambiguous && import_sav_info.has_ambiguous_slot0 &&
+                import_sav_info.ambiguous_slot0.active)
+                printf("  Candidate 8-empire slot 0: %-16s gold=%u\n",
+                       import_sav_info.ambiguous_slot0.name,
+                       (unsigned)import_sav_info.ambiguous_slot0.treasury);
+            for (int s = 0; s < import_sav_info.player_slot_count; s++) {
                 if (import_sav_info.sides[s].active) {
-                    printf("  Side %d: %-16s gold=%u\n", s + 1,
+                    printf(import_sav_info.layout_ambiguous ?
+                           "  Slot %d (unshifted): %-16s gold=%u\n" :
+                           "  Side %d: %-16s gold=%u\n",
+                           import_sav_info.layout_ambiguous ? s : s + 1,
                            import_sav_info.sides[s].name,
                            (unsigned)import_sav_info.sides[s].treasury);
                 }
             }
+            const realmrun_sav_side *neutral = &import_sav_info.sides[import_sav_info.neutral_slot];
+            if (import_sav_info.layout_ambiguous)
+                printf("  Neutral record: %-16s gold=%u\n", neutral->name,
+                       (unsigned)neutral->treasury);
+            else printf("  Neutral slot %u (owner ID %u): %-16s gold=%u\n",
+                   (unsigned)import_sav_info.neutral_slot,
+                   (unsigned)import_sav_info.neutral_owner_id,
+                   neutral->name, (unsigned)neutral->treasury);
+            puts("Partial .SAV support: imported header, sides/treasuries, cities; "
+                 "NOT decoded from .SAV (unverified layout): turn, army stacks, hero state, "
+                 "inventory, active orders");
             return 0;
         }
-        if (!scenario_dir && data_dir) {
-            if (!cli_find_sav_scenario(data_dir, import_sav_info.scenario_tag,
+        if (!scenario_dir && (data_dir || overlay_dir)) {
+            if (!cli_find_sav_scenario(overlay_dir, data_dir, import_sav_info.scenario_tag,
                                        import_scn_dir, sizeof(import_scn_dir))) {
-                fprintf(stderr, "realmrun: cannot find scenario '%s' for '%s' under '%s'\n",
-                        import_sav_info.scenario_tag, import_sav_path, data_dir);
+                fprintf(stderr, "realmrun: cannot find scenario '%s' for '%s' in overlay, data, or user scenarios\n",
+                        import_sav_info.scenario_tag, import_sav_path);
                 return 1;
             }
             scenario_dir = import_scn_dir;
@@ -427,23 +586,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Auto-detect game data root from <scenario_dir>/../.. when --data is omitted. */
-    char auto_data_dir[1024];
-    const char *probe_scn = scenario_dir ? scenario_dir : opts.editor_dir;
-    if (!data_dir && probe_scn) {
-        snprintf(auto_data_dir, sizeof(auto_data_dir), "%.900s/../..", probe_scn);
-        realmrun_vfs *probe_vfs = NULL;
-        if (realmrun_vfs_open(&probe_vfs, auto_data_dir, NULL, NULL) == REALMRUN_OK && probe_vfs) {
-            unsigned char *tmp = NULL;
-            size_t tmp_len = 0;
-            if (realmrun_vfs_read_file(probe_vfs, "terrain/data/plains0.pcx", &tmp, &tmp_len) == REALMRUN_OK) {
-                free(tmp);
-                data_dir = auto_data_dir;
-            }
-            realmrun_vfs_close(probe_vfs);
-        }
-    }
-
     /* --setup runs the interactive new-game setup screen (T-M4-06 slice 2):
      * the SIDES.DAT slots are assigned in the loop's setup phase, so an
      * explicit side list or a loaded save would conflict with it. */
@@ -456,11 +598,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Start from the preset (T-M7-02b): load + validate + map onto opts. A parse
-     * or read error is fatal; unknown keys only warn. When no --preset is given,
-     * default to trixy's `wl3-code-patch-no-tweaks.cfg` ("min" preset: core bug
-     * fixes, QoL & AI skill fixes ON; extreme balance tweaks OFF unless enabled
-     * via the Setup Wizard, preset.toml, or REALMRUN_CODEPATCH_TWEAKS=1). */
     realmrun_options_default(&opts.game_options);
     {
         char opt_path[1024];
@@ -469,11 +606,7 @@ int main(int argc, char **argv)
         opts.have_game_options = 1;
     }
 
-    if (preset_path) {
-        if (realmrun_sdl_opts_from_preset(preset_path, &opts) != 0)
-            return 1;
-        opts.codepatch_cli_override = 1;
-    } else {
+    if (!preset_path) {
         realmrun_options_apply_codepatch(&opts.game_options, &opts.codepatch);
         opts.have_codepatch = 1;
     }
@@ -544,7 +677,8 @@ int main(int argc, char **argv)
         ai_difficulty = (int)d;
     }
 
-    if (data_dir && *data_dir && cli_validate_data_dir_or_alert(data_dir, scenario_dir == NULL))
+    if (data_dir && *data_dir &&
+        cli_validate_data_dir_or_alert(data_dir, overlay_dir, scenario_dir == NULL))
         return 1;
 
     /* Audio (T-M2-04 runtime wiring): open one device for the whole run unless
@@ -555,9 +689,10 @@ int main(int argc, char **argv)
     memset(&audio, 0, sizeof(audio));
     realmrun_vfs *audio_vfs = NULL;
     if (!no_audio) {
-        const char *vfs_root = data_dir ? data_dir : scenario_dir;
+        const char *vfs_root = data_dir ? data_dir : (overlay_dir ? overlay_dir : scenario_dir);
+        const char *audio_ovl = (data_dir && overlay_dir) ? overlay_dir : NULL;
         if (vfs_root &&
-            realmrun_vfs_open(&audio_vfs, vfs_root, NULL, NULL) != REALMRUN_OK)
+            realmrun_vfs_open(&audio_vfs, vfs_root, audio_ovl, NULL) != REALMRUN_OK)
             audio_vfs = NULL; /* music lookup unavailable; sfx still work */
         if (realmrun_sdl_audio_open(&audio, audio_vfs, 44100, 0) != REALMRUN_OK) {
             fprintf(stderr, "realmrun: audio device unavailable, running silent\n");
@@ -605,7 +740,7 @@ int main(int argc, char **argv)
         opts.setup_save_path      = save_path;
         opts.setup_data_dir       = data_dir;
         /* Keep the menu profile live until the player starts a session. */
-        opts.setup_rules_name     = cli_pick_rules_name(NULL, rules_name, opts.game_options.ruleset_profile);
+        opts.setup_rules_name     = (rules_name && *rules_name) ? rules_name : NULL;
         rc = realmrun_sdl_loop_run(&opts);
     }
     /* --scenario DIR: open the scenario + session (diplomacy on), hand it to the
@@ -619,11 +754,14 @@ int main(int argc, char **argv)
         memset(&fopts, 0, sizeof fopts);
         fopts.scenario_dir  = scenario_dir;
         fopts.load_path     = load_path;
+        fopts.skip_opening_ai = have_import_sav;
         fopts.seed          = 1;   /* deterministic placeholder (matches realmrun-scn) */
         fopts.start_treasury = 100;
         fopts.ai_difficulty = ai_difficulty;
         fopts.data_dir      = data_dir;      /* game-data attach (audit item 2) */
-        fopts.rules_name    = cli_pick_rules_name(data_dir, rules_name, opts.game_options.ruleset_profile);
+        fopts.overlay_dir   = overlay_dir;
+        fopts.rules_name    = cli_pick_rules_name(data_dir, overlay_dir, rules_name,
+                                                 opts.game_options.ruleset_profile);
         if (opts.have_codepatch)
             fopts.codepatch = &opts.codepatch;
 
@@ -683,12 +821,18 @@ int main(int argc, char **argv)
             goto out_close_audio;
         }
         if (have_import_sav) {
-            e = realmrun_sav_import_to_session(&import_sav_info, &fs);
+            realmrun_sav_import_report rep;
+            e = realmrun_sav_import_to_session_ex(&import_sav_info, &fs, &rep);
             if (e != REALMRUN_OK) {
                 fprintf(stderr, "realmrun: cannot import .SAV '%s': %s\n",
                         import_sav_path, realmrun_strerror(e));
                 realmrun_frontend_session_close(&fs);
                 goto out_close_audio;
+            }
+            if (rep.partial) {
+                char warning[384];
+                realmrun_sav_format_partial_warning(&rep, warning, sizeof(warning));
+                fprintf(stderr, "realmrun: %s\n", warning);
             }
         }
         if (opts.pbem_load_path) {

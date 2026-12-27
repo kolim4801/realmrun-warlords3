@@ -5,7 +5,7 @@ unset CDPATH
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-VERSION=1.11.0
+VERSION=1.11.1
 out=dist-macos
 while [ "$#" -gt 0 ]; do
     case "$1" in

@@ -6,6 +6,9 @@
 
 #include <string.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <ctype.h>
+#endif
 
 /* All video/palette/audio bytes are authored here, no movie fixture. */
 typedef struct {
@@ -243,8 +246,23 @@ static void system_backend(realmrun_vfs *vfs, const char *path)
 {
     realmrun_movie m;
     realmrun_movie_config config = {1, 0, NULL, NULL};
+    const char *env = getenv("REALMRUN_LIBAV_DIR");
+    char *saved_env = env ? strdup(env) : NULL;
+    CHECK(!env || saved_env != NULL);
+    if (env && !saved_env) return;
     realmrun_movie_init(&m, &config, NULL, NULL);
     int present = realmrun_movie_available(&m);
+    {
+        CHECK(setenv("REALMRUN_LIBAV_DIR", "/nonexistent/realmrun-libav-test-dir", 1) == 0);
+        int fallback_present = realmrun_movie_available(&m);
+        if (!saved_env) CHECK(fallback_present == present);
+    }
+    if (saved_env) {
+        CHECK(setenv("REALMRUN_LIBAV_DIR", saved_env, 1) == 0);
+        free(saved_env);
+    } else {
+        CHECK(unsetenv("REALMRUN_LIBAV_DIR") == 0);
+    }
     fprintf(stderr, "test_movie: runtime backend %s\n", present ? "loaded" : "unavailable (stub/runtime)");
     realmrun_err expected = present ? REALMRUN_E_INVALID : REALMRUN_E_UNSUPPORTED;
     for (int i = 0; i < 3; ++i) {
@@ -267,12 +285,75 @@ static void system_backend(realmrun_vfs *vfs, const char *path)
     realmrun_movie_close(&m);
 }
 
+static void count_audio(void *user, const int16_t *samples, size_t frames,
+                        unsigned rate, unsigned channels)
+{
+    size_t *count = user;
+    CHECK(samples != NULL && rate > 0 && channels > 0);
+    *count += frames;
+}
+
+static void real_smk(const char *path, uint8_t *pixels)
+{
+    const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
+    const char *name = slash ? slash + 1 : path;
+    size_t len = slash ? (size_t)(slash - path) : 1;
+    if (slash && !len) len = 1;
+#ifdef _WIN32
+    if (slash && len == 2 && isalpha((unsigned char)path[0]) && path[1] == ':') len = 3;
+#endif
+    char *dir = malloc(len + 1);
+    CHECK(dir != NULL);
+    if (!dir) return;
+    if (slash) memcpy(dir, path, len);
+    else dir[0] = '.';
+    dir[len] = '\0';
+
+    realmrun_vfs *vfs = NULL;
+    realmrun_err e = realmrun_vfs_open(&vfs, dir, NULL, NULL);
+    CHECK(e == REALMRUN_OK);
+    free(dir);
+    if (e != REALMRUN_OK) return;
+    size_t audio_frames = 0;
+    realmrun_movie_config config = {1, 0, count_audio, &audio_frames};
+    realmrun_movie m;
+    realmrun_movie_init(&m, &config, NULL, NULL);
+    e = realmrun_movie_open(&m, vfs, name);
+    CHECK(e == REALMRUN_OK);
+    if (e == REALMRUN_OK) {
+        uint8_t palette[768];
+        for (int i = 0; i < 5; ++i) {
+            int got = 0;
+            e = realmrun_movie_next(&m, pixels, REALMRUN_MOVIE_PIXELS, palette, &got);
+            CHECK(e == REALMRUN_OK && got == 1);
+            if (e != REALMRUN_OK || !got) break;
+            CHECK(m.duration_ms > 0);
+        }
+        fprintf(stderr, "test_movie: real SMK audio frames: %zu\n", audio_frames);
+        CHECK(audio_frames > 0);
+    }
+    realmrun_movie_close(&m);
+    realmrun_vfs_close(vfs);
+}
+
 int main(void)
 {
     CHECK(unsetenv("REALMRUN_NO_MOVIES") == 0);
-    char root[] = "/tmp/realmrun-movie-XXXXXX";
-    CHECK(mkdtemp(root) != NULL);
-    char path[256];
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir)
+        tmpdir = access("/srv/storage/tmp", W_OK | X_OK) == 0 ? "/srv/storage/tmp" : "/tmp";
+    char root[1024];
+    int n = snprintf(root, sizeof root, "%s/realmrun-movie-XXXXXX", tmpdir);
+    CHECK(n > 0 && (size_t)n < sizeof root);
+    if (n <= 0 || (size_t)n >= sizeof root || !mkdtemp(root)) {
+        CHECK(0);
+        TEST_EXIT();
+    }
+    char path[1100];
     snprintf(path, sizeof path, "%s/Clip.bin", root);
     FILE *fp = fopen(path, "wb");
     CHECK(fp != NULL);
@@ -289,6 +370,8 @@ int main(void)
         sink_gating(vfs, pixels);
         gating(vfs);
         system_backend(vfs, path);
+        const char *smk = getenv("REALMRUN_TEST_SMK");
+        if (smk && *smk) real_smk(smk, pixels);
     }
     free(pixels);
     realmrun_vfs_close(vfs);

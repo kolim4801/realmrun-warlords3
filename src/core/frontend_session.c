@@ -1567,6 +1567,7 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
 {
     if (!fs || !opts || !opts->scenario_dir) return REALMRUN_E_INVALID;
     memset(fs, 0, sizeof(*fs));
+    fs->loaded_from_save = (opts->load_path != NULL && opts->load_path[0] != '\0');
     fs->pending_levelup_hero = -1;
     realmrun_rng_seed(&fs->hero_rng,
                       (opts->seed ? opts->seed : 1ULL) ^ 0x4845524F5733ULL);
@@ -1623,8 +1624,10 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
      * tables + rules over a VFS on data_dir and attach them to the game
      * config (F-11/F-12/F-05/F-06/F-07/F-20 become live), including on
      * load_path so RRHR hero/item records re-bind cleanly. */
-    if (opts->data_dir) {
-        if (realmrun_vfs_open(&fs->data_vfs, opts->data_dir, NULL, NULL) ==
+    if (opts->data_dir || opts->overlay_dir) {
+        const char *vfs_base = (opts->data_dir && *opts->data_dir) ? opts->data_dir : opts->overlay_dir;
+        const char *vfs_ovl = (opts->data_dir && *opts->data_dir && opts->overlay_dir && *opts->overlay_dir) ? opts->overlay_dir : NULL;
+        if (realmrun_vfs_open(&fs->data_vfs, vfs_base, vfs_ovl, NULL) ==
             REALMRUN_OK) {
             fs->gamedata = malloc(sizeof(*fs->gamedata));
             if (fs->gamedata) {
@@ -1827,7 +1830,7 @@ realmrun_err realmrun_frontend_session_open(realmrun_frontend_session *fs,
     if (used_newgame_setup) {
         if (opts->seats)
             frontend_sync_ai_mask_from_seats(fs, opts->seats);
-        if (frontend_has_active_human(fs) &&
+        if (!opts->skip_opening_ai && frontend_has_active_human(fs) &&
             realmrun_game_winner(&fs->session.game) < 0) {
             unsigned stepped_mask = 0;
             while (fs->session.game.current >= 1 &&
